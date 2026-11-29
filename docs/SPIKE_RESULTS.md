@@ -176,12 +176,14 @@ Expect `ALL PASS` from `spike.py`, exactly 100 / 300 admitted in the Lua rows, a
 | `kill -9` (4.6), one run | `always`: counter - acked 0 to +7 over 3 runs | `no`: 7,742 acknowledged, counter 0 (all lost). `everysec`: difference 0. `always`: acknowledged 6,464, counter 6,467, **difference +3** (at most 8 in flight) |
 
 
-**D12- results **
+**D12- results**
 
+```text
 valid key     -> 200 {'text': 'Premature optimization is the root of all evil.', 'author': 'Donald Knuth'}
 bad key       -> 401 {'error': 'invalid_api_key', 'message': 'Missing or invalid API key'}
 no header     -> 401 {'error': 'invalid_api_key', 'message': 'Missing or invalid API key'}
 baseline (500 sequential): p50=9.7ms p95=11.6ms p99=12.7ms ~103 req/s
+```
 
 
 **What your run shows.**
@@ -192,3 +194,24 @@ baseline (500 sequential): p50=9.7ms p95=11.6ms p99=12.7ms ~103 req/s
 5. **Limits of this run.** The `kill -9` test ran once (the reference ran three times). Timing numbers come from a container inside Docker Desktop's VM with 18 visible CPUs, so they are not a measurement of the final deployment.
 
 You should be able to explain, without notes: why the naive version overshoots (three steps with a gap between them), why a Lua script closes the gap (Redis runs it as one uninterruptible command), and why this experiment cannot prove fsync durability.
+
+
+## 7. HTTP-level measurements (D12 and D13)
+
+These measure the running service through Docker Compose (nginx, 2 API instances, Postgres, Redis with AOF `always`). They are **not** the G-4 measurement, which needs k6 at 200 rps constant.
+
+**Method:** `scripts/smoke.py`, 500 sequential `GET /v1/quote` requests from one client with a valid key, Windows / Docker Desktop.
+
+| Version | p50 | p95 | p99 | Throughput |
+|---|---|---|---|---|
+| D12 baseline (no limiter), 1 run | 9.7 ms | 11.6 ms | 12.7 ms | ~103 req/s |
+| D13 with limiter, run 1 | 13.7 ms | 18.0 ms | 20.9 ms | ~72 req/s |
+| D13 with limiter, run 2 (2026-11-29) | 12.5 ms | 17.5 ms | 22.9 ms | ~75 req/s |
+
+**Reading it:** the limiter adds about 3 to 4 ms at p50 and about 6 ms at p95 over the baseline across two runs; p99 varied by 2 ms between runs, so the tail is noisy. That is under the 10 ms target, but the numbers are not comparable to G-4: one sequential client is not 200 rps, two runs are not a real variance estimate, and the request goes through Docker Desktop's VM. Treat it as a sanity check, not evidence.
+
+**Concurrency check (G-1 through HTTP):** `smoke_limit.py` (quota 50, 200 concurrent) gave exactly 50 x `200` and 150 x `429` in three runs. This is not yet the repeated `test_multi_instance_limits` (20 repetitions, at least 3 instances).
+
+**Not measured yet:** 200 rps constant arrival rate (k6), p99 under load, the effect of `appendfsync always` vs `everysec` at HTTP level, the cost of the nginx `HTTP/1.0` upstream connection.
+
+**Reproduce:** `docker compose up -d`, then `python scripts\smoke.py` and `python scripts\smoke_limit.py`.

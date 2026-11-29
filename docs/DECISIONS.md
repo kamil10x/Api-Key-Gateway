@@ -169,3 +169,21 @@
 - **Reason:** the brief says any dummy data; the project is about access control.
 - **Alternatives:** a quotes table; an external dataset.
 - **Trade-offs:** none relevant to the guarantees.
+
+## D-24 Key state
+- **Selected:** key state derived from timestamps.
+- **Reason:** fewer states that can disagree, and grace expiry is exact with no sweep job.
+- **Alternatives:** a `status` column plus `grace_until`.
+- **Trade-offs:** queries use a timestamp predicate, and `is_usable` is the single definition.
+
+## D-25 Authorization header
+- **Selected:** `Authorization: Bearer` for customers and admin.
+- **Reason:** standard header, correct `WWW-Authenticate` on `401`.
+- **Alternatives:** `X-API-Key`.
+- **Trade-offs:** logs must redact `Authorization`.
+
+## D-26 Pepper versioning
+- **Selected:** no pepper versioning.
+- **Reason:** not a requirement, and it adds a column and tests.
+- **Alternatives:** a `hash_version` column.
+- **Trade-offs:** a leaked pepper means re-issuing all keys.

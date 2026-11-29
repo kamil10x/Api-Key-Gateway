@@ -1,6 +1,6 @@
 # DESIGN.md: Quota Gateway for the Quotes API
 
-> **Status:** v2, review-ready draft for mentor review, 2026-11-20. Week 1 scope: understand, decide, design. **No feature code exists**; the only code is a throwaway limiter spike (`spike/`) and an empty application skeleton.
+> **Status:** v3, 2026-11-29. Design from Week 1, synced to the code through D13. Admin endpoints, key hashing, `GET /v1/quote` and the limiter exist. Request-path auth is still the naive Postgres baseline (sections 12 and 21).
 >
 > | Document | Content |
 > |---|---|
@@ -11,7 +11,7 @@
 > | [THREAT_MODEL.md](THREAT_MODEL.md) | Threats T-01 to T-14 and how each guarantee will be proven |
 > | [WEEK1_CHECKLIST.md](WEEK1_CHECKLIST.md) | Completion checklist and review preparation |
 >
-> **Honesty rule.** Client requirements (R-xx, G-x, C-x) come from the brief; everything else is our assumption and is marked so. A guarantee is called **proven** only when a passing test exists; today none does. "Spike evidence" means partial support from [SPIKE_RESULTS.md](SPIKE_RESULTS.md).
+> **Honesty rule.** Client requirements (R-xx, G-x, C-x) come from the brief; everything else is our assumption and is marked so. A guarantee is called **proven** only when a passing test exists; today only partial evidence exists (see Appendix B). "Spike evidence" means partial support from [SPIKE_RESULTS.md](SPIKE_RESULTS.md).
 
 ---
 
@@ -112,7 +112,7 @@ Summary only; reasons, alternatives and trade-offs are in [DECISIONS.md](DECISIO
 | D-06 | Atomicity | Redis, one Lua script |
 | D-07 | Key storage | HMAC-SHA256 plus pepper, shown once |
 | D-08 | Rotation | Grace window, `active` keys only |
-| D-09 | Revocation | Immediate, Redis auth state, no per-instance cache |
+| D-09 | Revocation | Immediate, Redis auth state, no per-instance cache (target; Postgres baseline until D18) |
 | D-10 | Usage pipeline | Event inside admission, stream, worker, Postgres |
 | D-11 | Redis durability | AOF `always`, `noeviction`, rebuild after wipe |
 | D-12 | Redis down | Fail closed |
@@ -125,8 +125,11 @@ Summary only; reasons, alternatives and trade-offs are in [DECISIONS.md](DECISIO
 | D-19 | Time source | Redis `TIME`; app clock for month label |
 | D-20 | Topology | nginx, N instances, one Redis, one Postgres, worker |
 | D-21 | Isolation | `org_id` everywhere, enforced in data access |
-| D-22 | Identifiers | UUIDs, random `public_id` |
+| D-22 | Identifiers | UUIDs, random `prefix` |
 | D-23 | Quote data | Static list |
+| D-24 | Auth header | `Authorization: Bearer` for customers and admin |
+| D-25 | Pepper | No versioning; a leak is handled by re-issuing keys (T-12) |
+| D-26 | Key state | Derived from `revoked_at` / `expires_at`; no status column |
 
 ## 8. Rejected alternatives
 
@@ -150,12 +153,14 @@ Summary only; reasons, alternatives and trade-offs are in [DECISIONS.md](DECISIO
 | Raw usage kept 90 days | About 1.5 billion rows at the 200 rps peak | D-15 |
 | Postgres row-level security | Per-request session state on pooled connections | D-21 |
 | Redis Cluster / Sentinel | Beyond project scope; listed as limitation | D-20 |
+| Stored `status` column plus `grace_until` | More states that can disagree; grace expiry needs a sweep job | D-26 |
+| `hash_version` / pepper versioning | Not a requirement; extra column, config and tests | D-25 |
 
 ## 9. System architecture
 
 ```mermaid
 flowchart LR
-    C[Developer client] -->|X-API-Key| LB[nginx load balancer]
+    C[Developer client] -->|Bearer key| LB[nginx load balancer]
     O[Operator] -->|admin token| LB
     LB -->|adds X-Request-ID| A1[API instance 1]
     LB --> A2[API instance 2]
@@ -170,13 +175,38 @@ flowchart LR
 |---|---|---|
 | nginx | Distribute traffic; assign a unique `X-Request-ID` (overwriting any client value); retry a failed GET on another instance | none |
 | API instance (FastAPI) | Authenticate, run the limiter, serve the quote, admin and usage endpoints | none |
-| Redis | Auth entries, plan limits, token buckets, monthly counters, request markers, usage stream | derived, rebuildable (D-11) |
+| Redis | Auth entries (target), plan limits, token buckets, monthly counters, request markers, usage stream | derived, rebuildable (D-11) |
 | Worker | Stream to Postgres idempotently; hourly rollup; retention and reconcile jobs | none |
-| Postgres | Source of truth: plans, organizations, keys, usage, audit | durable |
+| Postgres | Source of truth: plans, orgs, keys, usage, audit | durable |
 
 **Principle:** instances are interchangeable and stateless; all shared state is in Redis or Postgres.
 
-**Repository layout (matches the skeleton):** `app/` (empty app plus empty packages `auth/ limiter/ usage/ admin/ quotes/ db/`), `tests/`, `perf/`, `spike/`, `nginx/nginx.conf`, `docker-compose.yml`, `Dockerfile`, `.github/workflows/ci.yml`.
+**Repository layout:**
+
+```text
+.
+├── alembic/
+├── app/
+│   ├── api/
+│   ├── core/
+│   ├── data/
+│   ├── models/
+│   ├── schemas/
+│   ├── services/
+│   └── worker/
+├── docs/
+├── nginx/
+├── scripts/
+├── spikes/
+├── tests/
+├── .github/workflows/ci.yml
+├── .env.example
+├── docker-compose.yml
+├── Dockerfile
+└── pyproject.toml
+```
+
+A `perf/` folder (k6 scripts and results) is added when the G-4 measurement is written.
 
 ## 10. Database design
 
@@ -185,32 +215,37 @@ Full detail: [DATABASE_DESIGN.md](DATABASE_DESIGN.md) (ER diagram, DDL sketch, c
 | Table | Purpose | Key constraints |
 |---|---|---|
 | `plans` | Rate, burst, monthly quota | unique `name`, positive checks |
-| `organizations` | Customer and its plan | unique `name`, FK to plans (RESTRICT) |
-| `api_keys` | `public_id`, `key_hash`, `hash_version`, `status`, `grace_until`, `replaced_by` | unique `public_id`; no plaintext column; status checks |
+| `orgs` | Customer and its plan | unique `name`, FK to plans (RESTRICT), `is_active` |
+| `api_keys` | `prefix`, `key_hash`, `label`, `expires_at`, `revoked_at`, `rotated_from_id` | unique `prefix`, unique `key_hash`; no plaintext column; state derived from timestamps |
 | `usage_events` | One row per admitted request | primary key `stream_id` (idempotent worker insert) |
 | `usage_hourly` | Rollup for reports and counter rebuild | primary key `(org_id, hour)` |
 | `audit_log` | Admin actions | append-only grants |
 
+Built so far: `plans`, `orgs`, `api_keys` (migration `29a8b6998958`). `usage_events`, `usage_hourly` and `audit_log` come in D15 to D16.
+
 ## 11. API endpoint sketch
 
-| Endpoint | Auth | Purpose |
-|---|---|---|
-| `GET /v1/quote` | API key | The protected quote (fixed by contract) |
-| `GET /usage` | API key or admin token | Usage and remaining quota (fixed by contract) |
-| `POST /admin/orgs` | Admin | Create an organization with a plan |
-| `POST /admin/orgs/{org_id}/keys` | Admin | Create a key (the fixed admin endpoint) |
-| `POST /admin/keys/{key_id}/rotate` | Admin | Issue a replacement; old key enters grace |
-| `POST /admin/keys/{key_id}/revoke` | Admin | Revoke immediately |
-| `PUT /admin/orgs/{org_id}/plan` | Admin | Change plan |
-| `GET /healthz` | none | Liveness (exists in the skeleton) |
-| `GET /readyz` | none | Readiness: Redis reachable, epoch present (later) |
+| Endpoint | Auth | Purpose | Built |
+|---|---|---|---|
+| `GET /v1/quote` | API key | The protected quote (fixed by contract) | D12, limiter D13 |
+| `GET /usage` | API key or admin token | Usage and remaining quota (fixed by contract) | D19 |
+| `POST /admin/plans` | Admin | Create a plan | D11 |
+| `GET /admin/plans` | Admin | List plans | D11 |
+| `POST /admin/orgs` | Admin | Create an organization with a plan | D11 |
+| `GET /admin/orgs` | Admin | List organizations | D11 |
+| `POST /admin/orgs/{org_id}/keys` | Admin | Create a key (the fixed admin endpoint) | D11 |
+| `POST /admin/keys/{key_id}/rotate` | Admin | Issue a replacement; old key enters grace | D18 |
+| `POST /admin/keys/{key_id}/revoke` | Admin | Revoke immediately | D18 |
+| `PUT /admin/orgs/{org_id}/plan` | Admin | Change plan | D19 |
+| `GET /healthz` | none | Liveness (exists in the skeleton) | skeleton |
+| `GET /readyz` | none | Readiness: Redis reachable, epoch present | later |
 
-Customer header: `X-API-Key: qk_<public_id>_<secret>`. Admin header: `Authorization: Bearer <admin token>`.
+Customer and admin both use `Authorization: Bearer <credential>`; the route decides which kind is checked.
 
 **Create key** returns `201` once, with the only copy of the key:
 
 ```json
-{ "key_id": "5b1f…", "api_key": "qk_Zk3pQ9_…", "org_id": "9c2e…", "status": "active" }
+{ "key_id": "5b1f…", "api_key": "qk_Zk3pQ9_…", "org_id": "9c2e…" }
 ```
 
 **Successful quote** (`200`) carries `X-Quota-Limit`, `X-Quota-Remaining`, `X-Quota-Reset` for the monthly allowance.
@@ -241,7 +276,7 @@ Customer header: `X-API-Key: qk_<public_id>_<secret>`. Admin header: `Authorizat
 
 `used`/`remaining` come from the Redis counter (current); `series` from Postgres may lag, hence `as_of`.
 
-Status codes: `401` unknown, revoked or expired keys with an **identical body**; `403` wrong credential type; `409` rotating a key that is not `active`; `429` limits; `503` Redis unavailable (with `Retry-After`).
+Status codes: `401` malformed, unknown, wrong, revoked or expired key (identical body; an admin token on a customer route is also 401); `403 org_inactive`; `409` rotating a key that is not active; `429` limits; `503` Redis unavailable (with `Retry-After`).
 
 ## 12. Authentication flow
 
@@ -253,11 +288,11 @@ sequenceDiagram
     participant R as Redis
     participant P as Postgres
     participant W as Worker
-    C->>N: GET /v1/quote with X-API-Key
+    C->>N: GET /v1/quote with Authorization
     N->>A: forward, add X-Request-ID
-    A->>R: read key entry by public_id
-    R-->>A: org_id, hash, hash_version, status, grace_until (miss means 401)
-    A->>A: HMAC with pepper, compare_digest, check status and grace
+    A->>R: read key entry by prefix
+    R-->>A: org_id, key_hash, expires_at, revoked_at (miss means 401)
+    A->>A: HMAC with pepper, compare_digest, check revoked_at and expires_at
     A->>R: read plan limits for org
     A->>R: run admit script
     alt limit hit
@@ -277,12 +312,14 @@ sequenceDiagram
     W->>P: idempotent insert and hourly rollup
 ```
 
-1. Parse `qk_<public_id>_<secret>`; a malformed key gets the uniform 401.
-2. Look up `key:<public_id>` in Redis. **A miss is a 401**; Postgres is never queried on the request path (D-09, T-13).
-3. Compute `HMAC-SHA256(pepper[hash_version], secret)`; compare with `hmac.compare_digest`; mismatch is the uniform 401.
-4. `active` passes; `rotating_out` passes only while `now < grace_until`; anything else is 401.
+1. Parse `qk_<prefix>_<secret>`; a malformed key gets the uniform 401.
+2. Look up `key:<prefix>` in Redis. **A miss is a 401**; Postgres is never queried on the request path (D-09, T-13).
+3. Compute `HMAC-SHA256(pepper, key)`; compare with `hmac.compare_digest`; mismatch is the uniform 401.
+4. A key with `revoked_at` set or `expires_at` in the past gets the uniform 401. Keys that are `active` or `rotating_out` (`expires_at` still in the future) pass. An organization with `is_active = false` gets `403 org_inactive`.
 5. Load plan limits, then run `admit` (section 13). Identical on every instance.
 6. Admin routes use a separate static bearer token (constant-time compare); an API key is not accepted there.
+
+> **Today (D12–D13):** step 2 is a Postgres lookup by `prefix` (2 queries per request, a deliberate baseline). Redis-only auth arrives in D18. Unknown prefixes burn an equal HMAC (`_dummy_hash`) so timing does not reveal whether a prefix exists.
 
 ## 13. Rate-limiting strategy
 
@@ -300,7 +337,7 @@ sequenceDiagram
 
 **Retry-After:** `rate_limited`: `ceil((1 - tokens) / rate)` seconds, minimum 1. `quota_exceeded`: seconds to the next UTC month.
 
-**Evidence so far** ([SPIKE_RESULTS.md](SPIKE_RESULTS.md)): exact counts in all scenarios including 4 processes; refill within 1 token of expectation over 3 to 5 s; a naive limiter overshot in every run. Not yet shown: behavior through HTTP with real instances.
+**Evidence so far** ([SPIKE_RESULTS.md](SPIKE_RESULTS.md)): exact counts in all scenarios including 4 processes; refill within 1 token of expectation over 3 to 5 s; a naive limiter overshot in every run. Through HTTP (D13, `scripts/smoke_limit.py`, nginx and 2 instances, one run): quota 50 with 200 concurrent requests gave exactly 50 x 200 and 150 x 429. This is not yet the repeated `test_multi_instance_limits`.
 
 ## 14. Monthly quota management
 
@@ -316,20 +353,23 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> active: create key
-    active --> rotating_out: rotate (a new key becomes active)
-    rotating_out --> revoked: grace_until passes
-    active --> revoked: revoke
-    rotating_out --> revoked: revoke
+    [*] --> active : create key
+    active --> rotating_out : rotate (old.expires_at = now + grace)
+    active --> revoked : revoke (revoked_at = now)
+    rotating_out --> expired : expires_at passes
+    rotating_out --> revoked : revoke
+    expired --> [*]
     revoked --> [*]
 ```
 
-- **Create:** generate `public_id` and a 256-bit secret; store only the HMAC; return the full key once; write the Redis entry and an audit row.
-- **Rotate** (`active` only, else 409): one transaction with a row lock creates the replacement `active`, sets the old key `rotating_out` with `grace_until = now + grace` (default 24 h, max 7 days) and `replaced_by`. Both keys share the organization's limits. Postgres first, then Redis write-through.
-- **Grace expiry:** checked on every request via `grace_until`, so it is exact without a timer; a sweep later marks `revoked` and removes the Redis entry.
-- **Revoke:** Postgres transaction, then removal from Redis in the same request; if the Redis step fails the request returns 500 and the operator retries (idempotent). No per-instance cache, so the next request on any instance is rejected (target <= 1 s).
-- **Concurrency:** two simultaneous rotations of one key: the row lock lets one win (201), the other gets 409.
-- **Pepper rotation:** `hash_version` says which pepper verifies a key; new keys use the newest (T-12).
+**States are derived, never stored (D-26).** `active` = `revoked_at IS NULL AND expires_at IS NULL`; `rotating_out` = `revoked_at IS NULL AND expires_at > now`; `expired` = `expires_at <= now`; `revoked` = `revoked_at <= now`. Only `active` and `rotating_out` authenticate (`ApiKey.is_usable` is the single definition).
+
+- **Create:** generate `prefix` and a 256-bit secret; store only the HMAC; return the full key once; write the Redis entry and an audit row.
+- **Rotate** (`active` only, else 409): one transaction with a row lock inserts the replacement with `rotated_from_id = old.id` and sets `old.expires_at = now + ROTATION_GRACE_SECONDS` (default 24 h, max 7 days); the old key is then `rotating_out` by derivation. Both keys share the organization's limits. Postgres first, then Redis write-through.
+- **Grace expiry:** checked on every request via `expires_at`, so it is exact without a timer; a cleanup job later removes the expired key's Redis entry.
+- **Revoke:** Postgres transaction sets `revoked_at`, then removal from Redis in the same request; if the Redis step fails the request returns 500 and the operator retries (idempotent). No per-instance cache, so the next request on any instance is rejected (target <= 1 s).
+- **Concurrency:** two simultaneous rotations of one key: the row lock lets one win (201), the other gets 409. A unique constraint on `rotated_from_id` (added in the D18 migration) lets the database reject a second replacement even if the lock is missed.
+- **Pepper rotation:** not supported (D-25). See T-12 and section 22.
 
 ## 16. Usage tracking and reporting
 
@@ -375,27 +415,27 @@ flowchart TD
 | Redis restart, files intact | Brief 503 | AOF `always` restores counters, buckets, stream; counter >= acknowledged (spike 4.6, process kill only) | Power-loss durability not independently verified |
 | Redis data lost | Not ready until rebuilt | Missing `meta:epoch`: rebuild counters from `usage_hourly`, reload keys and plans, then ready | Events not yet flushed (<= worker lag) lost |
 | Redis memory full | Admission fails, so 503 | `noeviction` rejects writes instead of deleting data; alert at 50% of `maxmemory` | Outage until space is freed |
-| Postgres down | Admin calls and key creation fail; metered traffic continues | Request path uses Redis only; stream buffers; worker retries and catches up | Long outage can exhaust Redis memory |
+| Postgres down | Admin calls and key creation fail; metered traffic continues (target, D18; today Postgres is on the request path, so the protected route fails too) | Request path uses Redis only; stream buffers; worker retries and catches up | Long outage can exhaust Redis memory |
 | Worker down or lagging | `series` in `/usage` stale | `as_of` shows it; lag alert; consumer group resumes with no loss | Reports trail reality |
 | Instance crash mid-request | Client may see a connection error | LB retries a GET on another instance; marker prevents double count | At most in-flight requests overcounted |
 | Duplicate stream delivery | None | Idempotent insert on `stream_id`; rollup only for inserted rows | None known |
 | Redis write-through fails after Postgres commit | Admin call returns 500 | Operator retries (idempotent); reconcile job repairs Redis auth and plan entries | Short window where Redis lags Postgres |
 | Clock skew between instances | None for limits | Bucket uses Redis `TIME` | Month label wrong within milliseconds of the boundary |
-| Admin token or pepper leak | See T-11, T-12 | Rotation procedures | Single shared admin token |
+| Admin token or pepper leak | See T-11, T-12 | Change `ADMIN_TOKEN`; for the pepper see T-12 | Single shared admin token |
 
 ## 19. Security considerations
 
 | Topic | Design |
 |---|---|
-| Key generation | 256 random bits via `secrets.token_urlsafe(32)`; `qk_<public_id>_<secret>` |
-| Key storage | `HMAC-SHA256(pepper, secret)` only; pepper outside the database; `hash_version` for rotation; no plaintext column (G-2, T-01) |
+| Key generation | 256 random bits via `secrets.token_urlsafe(32)`; `qk_<prefix>_<secret>` |
+| Key storage | `HMAC-SHA256(pepper, key)` only; pepper in the environment (`KEY_PEPPER`), not in the database; no pepper versioning (D-25); no plaintext column (G-2, T-01) |
 | One-time disclosure | The full key appears only in the create and rotate responses |
 | Comparison | `hmac.compare_digest`; identical 401 for unknown, wrong, revoked, expired keys (T-13) |
 | Revocation | Immediate, Redis write-through, no per-instance cache (T-02) |
-| Request-path isolation | Redis-only lookups; an invalid-key flood never reaches Postgres |
+| Request-path isolation | Redis-only lookups; an invalid-key flood never reaches Postgres (target; today every request, including unknown keys, queries Postgres) |
 | Admin access | Static token, constant-time compare, audited; restrict admin routes to an internal network at the LB (T-11) |
 | Tenant isolation | `org_id` on every row; the customer's organization comes from the key, never a parameter (D-21) |
-| Logging | `X-API-Key` and admin token redacted; no secrets in `audit_log` (T-14) |
+| Logging | `Authorization` and admin token redacted; no secrets in `audit_log` (T-14) |
 | Config secrets | `.env.example` has placeholders only; real values come from the environment |
 | Duplicate trust | `X-Request-ID` trusted only because instances are not directly reachable (A-12) |
 | Transport | TLS terminates at the load balancer (out of scope) |
@@ -406,7 +446,7 @@ flowchart TD
 
 | Guarantee | Test | Method / pass criterion | Status |
 |---|---|---|---|
-| G-1 | `test_multi_instance_limits` | >= 3 instances behind nginx; 10x L concurrent requests for allowance L; exactly L succeed; repeat 20 times | Planned (spike evidence at Redis level) |
+| G-1 | `test_multi_instance_limits` | >= 3 instances behind nginx; 10x L concurrent requests for allowance L; exactly L succeed; repeat 20 times | Planned (Redis-level spike; `smoke_limit.py` through nginx passed once) |
 | G-2 | `test_db_dump_no_usable_keys` | Dump all tables; no secret present; every stored value tried as a key gives 401; different pepper gives different hash | Planned |
 | G-3 | `test_usage_matches_served` | Constant load; `kill -9` an instance; Postgres count >= client 2xx and <= client 2xx + in-flight | Planned |
 | G-3 | `test_redis_restart_no_usage_loss` | Kill and restart Redis under load; counters and Postgres match client-observed admissions | Planned (spike 4.6 partial) |
@@ -423,15 +463,15 @@ flowchart TD
 | T-05 | `test_rate_limit_retry_storm` | Admitted <= burst + rate x duration; `Retry-After` accurate | Planned |
 | T-08 | `test_postgres_outage_buffering` | Warm-key traffic continues; no loss after recovery | Planned |
 | T-09 | `test_redis_down_fails_closed` | All 503, none 200, usage unchanged | Planned |
-| T-11 | `test_admin_endpoints_require_token` | Every admin route rejects missing or wrong token | Planned |
-| T-12 | `test_pepper_version_rotation` | Old keys verify under their version; new keys use the new one | Planned |
+| T-11 | `test_admin_endpoints_require_token` | Every admin route rejects missing or wrong token; admin token on `/v1/quote` and API key on `/admin/*` both rejected | Planned |
+| T-12 | `test_pepper_version_rotation` | Not applicable | Out of scope (D-25) |
 | T-13 | `test_uniform_401`, `test_invalid_key_flood_no_db_queries` | Identical responses; zero Postgres queries | Planned |
 | T-14 | `test_logs_redact_keys` | No key in captured logs | Planned |
 | R-06, R-07 | `test_usage_isolation`, `test_plan_change_immediate`, `test_quota_exceeded_retry_after` | Isolation, immediate plan effect, correct `Retry-After` | Planned |
 
 **CI** (`.github/workflows/ci.yml`): ruff check, ruff format check, mypy, pytest on every push; integration and chaos tests join as service containers when they exist.
 
-**Evidence today:** the spike and a passing empty-app check (`ruff`, `mypy --strict`, `pytest`).
+**Evidence today:** the spike; 86 passing pytest tests (unit, SQLite-backed API tests, real-Redis limiter integration tests); `scripts/smoke.py` and `scripts/smoke_limit.py` through Compose. Several rows above are already partly covered by these tests; each row is updated to Partial or Implemented when its named test exists.
 
 ## 21. Performance validation strategy
 
@@ -442,9 +482,13 @@ flowchart TD
 3. **Profile.** Find the real bottleneck rather than guessing.
 4. **Fix exactly one thing**, re-measure identically, save `perf/results/after.md`, explain the delta.
 
-**Hypotheses to test (not conclusions):** the number of Redis round trips on the request path (key entry, plan, admit; reading the plan inside the admit script would remove one); event-loop blocking from a synchronous client; HMAC cost (expected negligible); connection pool sizing; the nginx-to-instance connection (the app logs show nginx proxying with `HTTP/1.0`, which opens a new TCP connection for every request; `proxy_http_version 1.1` with an upstream `keepalive` pool is a cheap candidate fix); the write latency of `appendfsync always` (spike: p50 about 4x higher on the reference machine and about 7x on the student's, where one call reached p95 2.6 ms and p99 5.0 ms; the leading candidate for the real bottleneck).
+**Hypotheses to test (not conclusions):** the number of round trips on the request path (today: 2 Postgres queries for auth plus the admit call; target: key entry, plan, admit in Redis, and reading the plan inside the admit script would remove one); event-loop blocking from synchronous clients (the database layer is synchronous SQLAlchemy); HMAC cost (expected negligible); connection pool sizing; the nginx-to-instance connection (the app logs show nginx proxying with `HTTP/1.0`, which opens a new TCP connection for every request; `proxy_http_version 1.1` with an upstream `keepalive` pool is a cheap candidate fix); the write latency of `appendfsync always` (spike: p50 about 4x higher on the reference machine and about 7x on the student's, where one call reached p95 2.6 ms and p99 5.0 ms; the leading candidate for the real bottleneck).
 
-**What exists today:** only the Redis-level timing in the spike (admit p50 0.056 ms, p95 0.086 ms without AOF; p50 0.229 ms, p95 0.510 ms with AOF `always`; loopback, 1 vCPU sandbox). On the student's machine (Docker Desktop VM, Redis 8.0.2) the same call measured p50 0.135 ms / p95 0.291 ms without AOF and p50 0.888 ms / p95 2.603 ms with AOF `always`. This is **not** the G-4 measurement.
+**What exists today:**
+- Redis-level timing in the spike: admit p50 0.056 ms, p95 0.086 ms without AOF; p50 0.229 ms, p95 0.510 ms with AOF `always`; loopback, 1 vCPU sandbox. On the student's machine (Docker Desktop VM, Redis 8.0.2) the same call measured p50 0.135 ms / p95 0.291 ms without AOF and p50 0.888 ms / p95 2.603 ms with AOF `always`.
+- HTTP-level, 500 sequential requests from one client (`scripts/smoke.py`): D12 baseline (no limiter) p50 9.7 ms, p95 11.6 ms, p99 12.7 ms, about 103 req/s; D13 with limiter p50 13.7 ms, p95 18.0 ms, p99 20.9 ms, about 72 req/s. Single runs.
+
+These are **not** the G-4 measurement, which needs the k6 setup above.
 
 ## 22. Known limitations (and readiness for change)
 
@@ -463,7 +507,9 @@ These feed `LIMITATIONS.md` (a later deliverable).
 | Month label from the application clock | Milliseconds of misattributed traffic at month boundaries |
 | `X-Request-ID` trust | Safe only while instances are unreachable except through nginx |
 | `usage_events` unpartitioned | Fine at the assumed average; sustained 200 rps needs daily partitions |
-| Spike is Redis-level only | G-1 through HTTP, G-3 end to end, G-4 not yet evidenced |
+| No pepper rotation | A leaked `KEY_PEPPER` means all keys must be re-issued (T-12, D-25) |
+| Auth on the request path uses Postgres until D18 | A Postgres outage breaks the protected route; unknown-key floods reach the database (T-08, T-13) |
+| Spike is Redis-level only | G-1 through HTTP, G-3 end to end, G-4 not yet fully evidenced |
 | Compose verified only on one machine | The stack starts on the student's Windows/Docker Desktop setup (2026-11-21), nginx balances evenly across both instances, Redis runs with `appendfsync always` and `noeviction`, and the instances are not reachable directly; not tested on other machines or in CI |
 
 **Readiness for the expected mid-month change (C-08).** Plan limits are data; the limiter is generic over a scope key and window; usage is stored hourly.
@@ -484,13 +530,13 @@ Reviewed as a strict reviewer would. Weaknesses found and what changed:
 | # | Weakness | Area | Resolution |
 |---|---|---|---|
 | 1 | The earlier draft trusted a client `Idempotency-Key` to avoid double counting; a client could send one key forever, use the API free, and bypass the quota | Security, accounting | Marker on a **load-balancer-assigned** request id; client keys ignored (D-14, T-06) |
-| 2 | An unknown key fell back to a Postgres lookup, so an invalid-key flood could load the database | Security, scalability | Redis holds every usable key; a miss is a 401 with no database access (D-09, T-13) |
-| 3 | No way to rotate the pepper without invalidating every key | Security | `api_keys.hash_version` (D-07, T-12) |
+| 2 | An unknown key fell back to a Postgres lookup, so an invalid-key flood could load the database | Security, scalability | Redis holds every usable key; a miss is a 401 with no database access (D-09, T-13). Target design; implemented in D18 |
+| 3 | No way to rotate the pepper without invalidating every key | Security | Originally `api_keys.hash_version` (D-07, T-12). Superseded: pepper versioning dropped (D-25) |
 | 4 | "Usage matches served" was unprovable: recording after serving leaves a crash window | Accounting | Event written inside admission; guarantee restated precisely (D-10) |
 | 5 | A globally unique `request_id` would let reused ids drop usage rows | DB consistency | Row identity is the Redis `stream_id`; `request_id` informational |
 | 6 | A Redis restart could silently reset counters; durability settings were unnamed | Reliability | AOF `always`, `noeviction`, epoch rebuild (D-11); spike 4.6 shows why AOF is needed |
 | 7 | 90-day raw retention implied about 1.5 billion rows at the 200 rps peak | Scalability | 14 days raw, 13 months rollup; counters rebuilt from the rollup; sizing and partition path (D-15) |
-| 8 | Two concurrent rotations of one key could create two replacements | Race condition | Row lock, `active`-only rotation, 409 (D-08) |
+| 8 | Two concurrent rotations of one key could create two replacements | Race condition | Row lock, `active`-only rotation, 409 (D-08); unique `rotated_from_id` planned for D18 |
 | 9 | Redis write-through can fail after a Postgres commit, leaving Redis stale | Consistency | Operator retry (idempotent) plus a reconcile job |
 | 10 | After a Redis wipe a void of a pre-wipe admission could drive a counter negative | Correctness | Reads clamped at zero; reconcile corrects drift |
 | 11 | `X-RateLimit-*` headers were ambiguous between rate and quota | API clarity | Success responses carry `X-Quota-*`; the 429 body describes the limit that triggered |
@@ -498,7 +544,7 @@ Reviewed as a strict reviewer would. Weaknesses found and what changed:
 | 13 | Three Redis round trips per request may threaten the 10 ms budget | Performance | Listed as the first hypothesis to measure; not changed blindly |
 | 14 | De-duplication depends on instances being unreachable except through nginx | Security | Assumption A-12, Compose publishes no app ports, listed as a limitation |
 
-**Not fixed (accepted and documented):** single Redis and Postgres, single admin token, no per-IP throttle, no anomaly detection, unpartitioned `usage_events`, fsync durability not independently verified, spike limited to the Redis level.
+**Not fixed (accepted and documented):** single Redis and Postgres, single admin token, no per-IP throttle, no anomaly detection, unpartitioned `usage_events`, fsync durability not independently verified, spike limited to the Redis level, no pepper rotation.
 
 ## Appendix B. What is and is not proven today
 
@@ -508,5 +554,6 @@ Reviewed as a strict reviewer would. Weaknesses found and what changed:
 | Limits exact across processes at the Redis level | **Measured** in the spike |
 | Concurrent duplicate request ids admit once | **Measured** in the spike (200 of 200 rounds) |
 | Persistence off loses everything; `always` loses nothing on a process kill | **Measured** in the spike (not power loss) |
-| G-1 through HTTP, G-2, G-3 end to end, G-4 | **Not yet proven**; tests planned in section 20 |
+| G-1 through HTTP | **Partial:** `smoke_limit.py` through nginx and 2 instances gave exactly 50 of 200 (one run); the 20-repeat `test_multi_instance_limits` is not written yet |
+| G-2, G-3 end to end, G-4 | **Not yet proven**; tests planned in section 20 |
 | Compose stack starts with `docker compose up` | **Verified on the student's machine, 2026-11-21:** all five services start, health checks pass, requests through nginx succeed and split 5/5 across `app1` and `app2`, Redis settings are as designed, instances are unreachable directly |
