@@ -1,5 +1,7 @@
+import logging
 import re
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
 from functools import lru_cache
 from typing import Annotated
@@ -14,6 +16,7 @@ from app.data.redis_client import get_redis
 
 # nginx's $request_id is 32 hex chars; anything else is treated as "no id".
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{8,64}")
+log = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -25,12 +28,25 @@ def _iso(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _void_quitely(
+    # Never mask the original error; a missed void only overcounts (allowed by G-3).
+    limiter: AdmissionController,
+    adm: Admission,
+    org_id: uuid.UUID,
+    request_id: str,
+) -> None:
+    try:
+        limiter.void(adm, org_id=org_id, request_id=request_id)
+    except LimiterUnavailableError:
+        log.warning("void failed, usage overcounted by one")
+
+
 def admit_request(
     ctx: Annotated[AuthContext, Depends(authenticate_api_key)],
     limiter: Annotated[AdmissionController, Depends(get_limiter)],
     response: Response,
     x_request_id: Annotated[str | None, Header()] = None,
-) -> Admission:
+) -> Iterator[Admission]:
     if x_request_id and _REQUEST_ID.fullmatch(x_request_id):
         request_id, use_idem = x_request_id, True  # D-14: LB-assigned id
     else:
@@ -72,4 +88,10 @@ def admit_request(
     response.headers["X-Quota-Limit"] = str(ctx.limits.monthly_quota)
     response.headers["X-Quota-Remaining"] = str(max(0, adm.remaining))
     response.headers["X-Quota-Reset"] = str(int(adm.quota_reset_at.timestamp()))
-    return adm
+
+    try:
+        yield adm
+    except Exception:
+        if adm.reason == "ok":
+            _void_quitely(limiter, adm, ctx.org_id, request_id)
+        raise

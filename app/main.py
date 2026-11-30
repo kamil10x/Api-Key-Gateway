@@ -5,8 +5,8 @@ from app.api.admin import router as admin_router
 from app.core.errors import register_error_handlers
 
 app = FastAPI(title="API-key Gateway")
-register_error_handlers(app)
 
+register_error_handlers(app)
 app.include_router(admin_router)
 app.include_router(quotes.router)
 
