@@ -18,7 +18,14 @@ def _key(
 
 
 def test_tables_registered() -> None:
-    assert set(Base.metadata.tables) == {"plans", "orgs", "api_keys"}
+    assert set(Base.metadata.tables) == {
+        "plans",
+        "orgs",
+        "api_keys",
+        "usage_events",
+        "usage_hourly",
+        "usage_void_pending",
+    }
 
 
 def test_api_keys_never_store_plaintext_secret() -> None:

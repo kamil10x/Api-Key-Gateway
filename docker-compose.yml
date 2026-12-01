@@ -51,6 +51,12 @@ services:
   app2:
     <<: *app
 
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      test: ["NONE"]
+
   nginx:
     image: nginx:1.27
     volumes:
@@ -62,8 +68,6 @@ services:
         condition: service_healthy
       app2:
         condition: service_healthy
-
-  # worker: added when the usage pipeline is built (DESIGN section 16).
 
 volumes:
   pgdata:
