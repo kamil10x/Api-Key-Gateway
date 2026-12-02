@@ -54,8 +54,9 @@ services:
   worker:
     <<: *app
     command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
     healthcheck:
-      test: ["NONE"]
+      disable: true
 
   nginx:
     image: nginx:1.27

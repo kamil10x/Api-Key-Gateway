@@ -1,8 +1,11 @@
 -- admit.lua: atomic quota check + token bucket + replay marker + usage event (D-05, D-06, D-10)
 -- KEYS[1]=bucket  KEYS[2]=monthly counter  KEYS[3]=request marker  KEYS[4]=usage stream
+-- KEYS[5]=epoch marker (absent: Redis lost its data, counters not rebuilt yet; D-11)
 -- ARGV: 1 rate/s  2 burst  3 monthly quota  4 counter TTL s  5 marker TTL s
 --       6 request_id  7 org_id  8 key_id  9 use_marker ('1' or '0')
 -- Returns {allowed, reason, remaining, retry_after_ms, stream_id}. A rejection changes nothing.
+if redis.call('EXISTS', KEYS[5]) == 0 then return {0, 'not_ready', 0, 0, ''} end
+
 local t = redis.call('TIME')
 local now_ms = t[1] * 1000 + math.floor(t[2] / 1000)
 local rate  = tonumber(ARGV[1])

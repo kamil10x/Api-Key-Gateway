@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     worker_batch_size: int = 200
     worker_block_ms: int = 1000
     worker_claim_idle_ms: int = 30_000
+    reconcile_interval_seconds: int = 300
+    reconcile_settle_seconds: float = 2.0
 
 
 settings = Settings()  # type: ignore[call-arg]

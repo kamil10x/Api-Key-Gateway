@@ -253,13 +253,19 @@ class UsageWorker:
                 handled += len(entries)
         return handled
 
-    def run_forever(self, should_stop: Callable[[], bool]) -> None:
+    def run_forever(
+        self,
+        should_stop: Callable[[], bool],
+        on_tick: Callable[[], None] | None = None,
+    ) -> None:
         need_group = True
         while not should_stop():
             try:
                 if need_group:
                     self.ensure_group()
                     need_group = False
+                if on_tick is not None:
+                    on_tick()  # epoch check and periodic reconcile
                 handled = self.run_once()
             except (*_TRANSIENT, redis.RedisError) as exc:
                 log.warning("usage worker backing off: %s", type(exc).__name__)

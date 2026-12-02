@@ -9,7 +9,7 @@ import pytest
 import redis
 
 from app.core.config import settings
-from app.core.limiter import STREAM_KEY, Admission, Limiter, Limits
+from app.core.limiter import EPOCH_KEY, STREAM_KEY, Admission, Limiter, Limits
 from app.data.redis_client import RedisClient
 
 pytestmark = pytest.mark.integration
@@ -34,6 +34,7 @@ def r() -> Iterator[RedisClient]:
         socket_connect_timeout=settings.redis_timeout_seconds,
     )
     client.flushdb()
+    client.set(EPOCH_KEY, "test")
     try:
         yield client
     finally:

@@ -42,3 +42,5 @@ pgdata/
 *.swo
 .DS_Store
 Thumbs.db
+
+.smoke_wipe.json

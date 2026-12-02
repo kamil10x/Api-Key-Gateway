@@ -16,6 +16,7 @@ from app.data.redis_client import RedisClient
 log = logging.getLogger(__name__)
 
 STREAM_KEY = "usage:events"
+EPOCH_KEY = "meta:epoch"  # absent = Redis lost its data and counters are not rebuilt yet (D-11)
 _LUA_DIR = Path(__file__).parent / "lua"
 _COUNTER_TTL_EXTRA = timedelta(days=7)
 
@@ -74,6 +75,14 @@ def _tag(org_id: uuid.UUID) -> str:
     return f"{{org:{org_id}}}"  # hash tag keeps one org's keys in one Cluster slot
 
 
+def counter_key(org_id: uuid.UUID, month: str) -> str:
+    return f"{_tag(org_id)}:q:{month}"
+
+
+def counter_ttl_seconds(now: datetime) -> int:
+    return int((next_month_start(now) - now + _COUNTER_TTL_EXTRA).total_seconds())
+
+
 class Limiter:
     def __init__(
         self,
@@ -100,14 +109,19 @@ class Limiter:
         now = self._clock()
         month = month_label(now)
         reset_at = next_month_start(now)
-        ttl = int((reset_at - now + _COUNTER_TTL_EXTRA).total_seconds())
         tag = _tag(org_id)
-        keys = [f"{tag}:bucket", f"{tag}:q:{month}", f"{tag}:idem:{request_id}", STREAM_KEY]
+        keys = [
+            f"{tag}:bucket",
+            counter_key(org_id, month),
+            f"{tag}:idem:{request_id}",
+            STREAM_KEY,
+            EPOCH_KEY,
+        ]
         args: list[str | int | float] = [
             limits.rate_per_second,
             limits.burst,
             limits.monthly_quota,
-            ttl,
+            counter_ttl_seconds(now),
             self._marker_ttl,
             request_id,
             str(org_id),
@@ -120,8 +134,12 @@ class Limiter:
             log.warning("limiter unavailable: %s", type(exc).__name__)
             raise LimiterUnavailableError from exc
 
-        allowed = int(out[0]) == 1
         reason = str(out[1])
+        if reason == "not_ready":
+            log.warning("redis has no epoch marker: counters not rebuilt yet, failing closed")
+            raise LimiterUnavailableError
+
+        allowed = int(out[0]) == 1
         if reason == "rate_limited":
             retry_s = max(1, math.ceil(int(out[3]) / 1000))
         elif reason == "quota_exceeded":
@@ -145,7 +163,7 @@ class Limiter:
             return False
         tag = _tag(org_id)
         keys = [
-            f"{tag}:q:{admission.month}",
+            counter_key(org_id, admission.month),
             f"{tag}:void:{admission.stream_id}",
             f"{tag}:idem:{request_id}",
             STREAM_KEY,

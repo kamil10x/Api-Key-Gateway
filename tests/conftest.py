@@ -22,6 +22,7 @@ from app.api.admin import router as admin_router  # noqa: E402
 from app.core.admission import get_limiter  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.errors import register_error_handlers  # noqa: E402
+from app.core.limiter import EPOCH_KEY  # noqa: E402
 from app.data.db import get_db  # noqa: E402
 from app.data.redis_client import RedisClient  # noqa: E402
 from app.models import Base  # noqa: E402
@@ -88,6 +89,7 @@ def redis_client() -> Iterator[RedisClient]:
     if rc.connection_pool.connection_kwargs.get("db", 0) == 0:
         pytest.skip("refusing to flush database 0; set TEST_REDIS_URL to a /15 URL")
     rc.flushdb()
+    rc.set(EPOCH_KEY, "test")
     yield rc
     rc.flushdb()
     rc.close()
