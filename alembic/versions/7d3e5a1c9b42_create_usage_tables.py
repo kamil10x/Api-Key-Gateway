@@ -33,9 +33,7 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("stream_id", name=op.f("pk_usage_events")),
     )
-    op.create_index(
-        "ix_usage_events_org_id_occurred_at", "usage_events", ["org_id", "occurred_at"]
-    )
+    op.create_index("ix_usage_events_org_id_occurred_at", "usage_events", ["org_id", "occurred_at"])
     op.create_index("ix_usage_events_occurred_at", "usage_events", ["occurred_at"])
 
     op.create_table(
