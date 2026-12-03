@@ -1,20 +1,18 @@
+import logging
+import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, Header
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.core.errors import AppError, ForbiddenError, UnauthorizedError
+from app.core.auth_store import AuthStore, AuthStoreUnavailableError, get_auth_store
+from app.core.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
 from app.core.keys import hash_secret, parse_key, verify_key
 from app.core.limiter import Limits
-from app.data.db import get_db
-from app.models import ApiKey, Org, Plan
 
-DbSession = Annotated[Session, Depends(get_db)]
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -30,10 +28,6 @@ def _dummy_hash() -> str:
     return hash_secret("timing-equaliser")
 
 
-def _aware(dt: datetime) -> datetime:
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)  # SQLite returns naive datetimes
-
-
 def _invalid() -> UnauthorizedError:
     # Same body for every failure so callers can't tell which part was wrong.
     return UnauthorizedError(
@@ -43,11 +37,19 @@ def _invalid() -> UnauthorizedError:
     )
 
 
+def _unavailable() -> ServiceUnavailableError:
+    return ServiceUnavailableError(
+        "service_unavailable",
+        "Authentication state unavailable, retry shortly",
+        headers={"Retry-After": "1"},
+    )
+
+
 def authenticate_api_key(
-    db: DbSession,
+    store: Annotated[AuthStore, Depends(get_auth_store)],
     authorization: Annotated[str | None, Header()] = None,
 ) -> AuthContext:
-    # BASELINE (D12): two DB queries per request on purpose; replaced by cache later.
+    """Redis-only (D-09): Postgres is never queried on the request path (T-08, T-13)."""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise _invalid()
     raw = authorization[7:].strip()
@@ -56,34 +58,35 @@ def authenticate_api_key(
         raise _invalid()
     prefix, _ = parsed
 
-    key = db.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
-    if key is None:
+    try:
+        lookup = store.lookup_key(prefix)
+    except AuthStoreUnavailableError as exc:
+        raise _unavailable() from exc
+    if not lookup.ready:  # Redis lost its data: not rebuilt yet, so a miss proves nothing
+        raise _unavailable()
+
+    entry = lookup.entry
+    if entry is None:
         verify_key(raw, _dummy_hash())  # burn equal HMAC time for unknown prefixes
         raise _invalid()
-    if not verify_key(raw, key.key_hash):
+    if not verify_key(raw, entry.key_hash):
         raise _invalid()
+    if entry.expires_at is not None and entry.expires_at <= time.time():
+        raise _invalid()  # rotating_out key past its grace window: exact, no timer needed
 
-    now = datetime.now(UTC)
-    if key.revoked_at is not None and _aware(key.revoked_at) <= now:
-        raise _invalid()
-    if key.expires_at is not None and _aware(key.expires_at) <= now:
-        raise _invalid()
-
-    org = db.get(Org, key.org_id)
-    if org is None or not org.is_active:
+    try:
+        org = store.get_org(entry.org_id)
+    except AuthStoreUnavailableError as exc:
+        raise _unavailable() from exc
+    if org is None:  # key entry without org entry: inconsistent, the worker sync repairs it
+        log.error("org entry missing for key %s", entry.key_id)
+        raise _unavailable()
+    if not org.is_active:
         raise ForbiddenError("org_inactive", "Organization is disabled")
 
-    plan = db.get(Plan, org.plan_id)
-    if plan is None:  # FK is RESTRICT, so this should be impossible
-        raise AppError("internal_error", "Plan not found")
-
     return AuthContext(
-        org_id=org.id,
-        key_id=key.id,
+        org_id=org.org_id,
+        key_id=entry.key_id,
         plan_id=org.plan_id,
-        limits=Limits(
-            rate_per_second=plan.rate_limit_per_second,
-            burst=plan.burst,
-            monthly_quota=plan.monthly_quota,
-        ),
+        limits=org.limits,
     )

@@ -15,14 +15,7 @@ from app.core.errors import register_error_handlers
 from app.core.keys import hash_secret, parse_key, verify_key
 from app.data.db import get_db
 from app.models import ApiKey, Base, Org
-
-VALID_PLAN: dict[str, Any] = {
-    "name": "pro",
-    "rate_limit_per_second": 20,
-    "burst": 40,
-    "monthly_quota": 100_000,
-}
-UNKNOWN_ID = "00000000-0000-4000-8000-000000000000"
+from tests.conftest import UNKNOWN_ID, VALID_PLAN, make_org, make_plan
 
 
 @pytest.fixture
@@ -55,22 +48,6 @@ def auth() -> dict[str, str]:
     return {"Authorization": f"Bearer {settings.admin_token}"}
 
 
-def make_plan(client: TestClient, auth: dict[str, str], **overrides: Any) -> dict[str, Any]:
-    resp = client.post("/admin/plans", headers=auth, json={**VALID_PLAN, **overrides})
-    assert resp.status_code == 201, resp.text
-    body: dict[str, Any] = resp.json()
-    return body
-
-
-def make_org(
-    client: TestClient, auth: dict[str, str], plan_id: str, name: str = "acme"
-) -> dict[str, Any]:
-    resp = client.post("/admin/orgs", headers=auth, json={"name": name, "plan_id": plan_id})
-    assert resp.status_code == 201, resp.text
-    body: dict[str, Any] = resp.json()
-    return body
-
-
 # --- admin auth (T-11) -------------------------------------------------------
 
 ADMIN_ROUTES = [
@@ -79,6 +56,8 @@ ADMIN_ROUTES = [
     ("POST", "/admin/orgs"),
     ("GET", "/admin/orgs"),
     ("POST", f"/admin/orgs/{UNKNOWN_ID}/keys"),
+    ("POST", f"/admin/keys/{UNKNOWN_ID}/rotate"),
+    ("POST", f"/admin/keys/{UNKNOWN_ID}/revoke"),
 ]
 
 

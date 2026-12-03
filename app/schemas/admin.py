@@ -4,6 +4,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+MAX_GRACE_SECONDS = 7 * 24 * 3600  # rotation grace is capped at 7 days (D-08)
 INT32_MAX = 2_147_483_647  # plan columns are 32-bit integers
 
 
@@ -64,3 +65,33 @@ class KeyCreated(BaseModel):
     org_id: uuid.UUID
     label: str | None
     created_at: datetime
+
+
+class KeyRotate(_Request):
+    grace_seconds: int | None = Field(default=None, ge=1, le=MAX_GRACE_SECONDS)
+
+
+class KeyRotated(BaseModel):
+    """The replacement key. Like KeyCreated, the only place its plaintext appears."""
+
+    key_id: uuid.UUID
+    api_key: str
+    prefix: str
+    org_id: uuid.UUID
+    label: str | None
+    created_at: datetime
+    rotated_from_id: uuid.UUID
+    old_key_expires_at: datetime
+    grace_seconds: int
+
+
+class KeyState(BaseModel):
+    key_id: uuid.UUID
+    org_id: uuid.UUID
+    prefix: str
+    label: str | None
+    state: str
+    created_at: datetime
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    rotated_from_id: uuid.UUID | None

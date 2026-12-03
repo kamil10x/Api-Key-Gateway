@@ -44,3 +44,4 @@ pgdata/
 Thumbs.db
 
 .smoke_wipe.json
+.smoke_keys.json

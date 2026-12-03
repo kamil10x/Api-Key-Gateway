@@ -20,13 +20,17 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 from app.api import quotes  # noqa: E402
 from app.api.admin import router as admin_router  # noqa: E402
 from app.core.admission import get_limiter  # noqa: E402
+from app.core.auth_store import get_auth_store  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.errors import register_error_handlers  # noqa: E402
 from app.core.limiter import EPOCH_KEY  # noqa: E402
 from app.data.db import get_db  # noqa: E402
 from app.data.redis_client import RedisClient  # noqa: E402
 from app.models import Base  # noqa: E402
-from tests.fakes import AllowAllLimiter  # noqa: E402
+from tests.fakes import (
+    AllowAllLimiter,  # noqa: E402
+    FakeAuthStore,  # noqa: E402
+)
 
 VALID_PLAN: dict[str, Any] = {
     "name": "pro",
@@ -48,7 +52,12 @@ def session_factory() -> Iterator[sessionmaker[Session]]:
 
 
 @pytest.fixture
-def app(session_factory: sessionmaker[Session]) -> FastAPI:
+def auth_store() -> FakeAuthStore:
+    return FakeAuthStore()
+
+
+@pytest.fixture
+def app(session_factory: sessionmaker[Session], auth_store: FakeAuthStore) -> FastAPI:
     application = FastAPI()
     register_error_handlers(application)
     application.include_router(admin_router)
@@ -60,6 +69,7 @@ def app(session_factory: sessionmaker[Session]) -> FastAPI:
 
     application.dependency_overrides[get_db] = override_get_db
     application.dependency_overrides[get_limiter] = lambda: AllowAllLimiter()
+    application.dependency_overrides[get_auth_store] = lambda: auth_store
     return application
 
 

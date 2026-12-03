@@ -1,7 +1,9 @@
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.auth_store import AuthStoreUnavailableError, KeyEntry, KeyLookup, OrgEntry
 from app.core.limiter import (
     Admission,
     LimiterUnavailableError,
@@ -84,3 +86,38 @@ class UnavailableLimiter:
 
     def void(self, admission: Admission, *, org_id: uuid.UUID, request_id: str) -> bool:
         raise LimiterUnavailableError
+
+
+class FakeAuthStore:
+    """In-memory AuthStore: unit tests need no Redis. Flip .ready / .down to simulate failures."""
+
+    def __init__(self) -> None:
+        self.keys: dict[str, KeyEntry] = {}
+        self.orgs: dict[uuid.UUID, OrgEntry] = {}
+        self.ready = True
+        self.down = False
+
+    def _check(self) -> None:
+        if self.down:
+            raise AuthStoreUnavailableError
+
+    def lookup_key(self, prefix: str) -> KeyLookup:
+        self._check()
+        return KeyLookup(ready=self.ready, entry=self.keys.get(prefix))
+
+    def get_org(self, org_id: uuid.UUID) -> OrgEntry | None:
+        self._check()
+        return self.orgs.get(org_id)
+
+    def put_keys(self, entries: Sequence[KeyEntry]) -> None:
+        self._check()
+        for entry in entries:
+            self.keys[entry.prefix] = entry
+
+    def delete_key(self, prefix: str) -> None:
+        self._check()
+        self.keys.pop(prefix, None)
+
+    def put_org(self, entry: OrgEntry) -> None:
+        self._check()
+        self.orgs[entry.org_id] = entry

@@ -25,6 +25,7 @@ def test_tables_registered() -> None:
         "usage_events",
         "usage_hourly",
         "usage_void_pending",
+        "audit_log",
     }
 
 

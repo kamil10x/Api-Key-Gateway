@@ -1,12 +1,12 @@
+import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from httpx import Response
 
-from app.models import ApiKey, Org
+from tests.fakes import FakeAuthStore
 from tests.helpers import make_org, make_plan
 
 
@@ -14,12 +14,18 @@ from tests.helpers import make_org, make_plan
 def issued(client: TestClient, auth: dict[str, str]) -> dict[str, str]:
     org = make_org(client, auth, make_plan(client, auth)["id"])
     body = client.post(f"/admin/orgs/{org['id']}/keys", headers=auth).json()
-    return {"org_id": org["id"], "api_key": body["api_key"], "prefix": body["prefix"]}
+    return {
+        "org_id": org["id"],
+        "key_id": body["key_id"],
+        "api_key": body["api_key"],
+        "prefix": body["prefix"],
+    }
 
 
-def call(client: TestClient, key: str | None) -> "TestClient.get":  # type: ignore[name-defined]
+def call(client: TestClient, key: str | None) -> Response:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
-    return client.get("/v1/quote", headers=headers)
+    resp: Response = client.get("/v1/quote", headers=headers)
+    return resp
 
 
 def test_valid_key_gets_a_quote(client: TestClient, issued: dict[str, str]) -> None:
@@ -46,43 +52,38 @@ def test_wrong_secret_and_unknown_prefix_look_identical(
     assert wrong_secret.json() == unknown_prefix.json()
 
 
-def _set_key(sf: sessionmaker[Session], prefix: str, **fields: datetime) -> None:
-    with sf() as s:
-        row = s.scalars(select(ApiKey).where(ApiKey.prefix == prefix)).one()
-        for k, v in fields.items():
-            setattr(row, k, v)
-        s.commit()
-
-
 def test_revoked_key_is_401(
-    client: TestClient, issued: dict[str, str], session_factory: sessionmaker[Session]
+    client: TestClient, auth: dict[str, str], issued: dict[str, str]
 ) -> None:
-    _set_key(session_factory, issued["prefix"], revoked_at=datetime.now(UTC) - timedelta(seconds=1))
-    assert call(client, issued["api_key"]).status_code == 401
+    resp = client.post(f"/admin/keys/{issued['key_id']}/revoke", headers=auth)
+    assert resp.status_code == 200
+    revoked = call(client, issued["api_key"])
+    wrong = call(client, f"qk_{issued['prefix']}_nottherealsecret")
+    assert revoked.status_code == 401
+    assert revoked.json() == wrong.json()  # a revoked key looks like any invalid key
 
 
 def test_expired_key_is_401(
-    client: TestClient, issued: dict[str, str], session_factory: sessionmaker[Session]
+    client: TestClient, issued: dict[str, str], auth_store: FakeAuthStore
 ) -> None:
-    _set_key(session_factory, issued["prefix"], expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    entry = auth_store.keys[issued["prefix"]]
+    auth_store.keys[issued["prefix"]] = replace(entry, expires_at=time.time() - 1)
     assert call(client, issued["api_key"]).status_code == 401
 
 
 def test_future_expiry_still_works(
-    client: TestClient, issued: dict[str, str], session_factory: sessionmaker[Session]
+    client: TestClient, issued: dict[str, str], auth_store: FakeAuthStore
 ) -> None:
-    _set_key(session_factory, issued["prefix"], expires_at=datetime.now(UTC) + timedelta(hours=1))
+    entry = auth_store.keys[issued["prefix"]]
+    auth_store.keys[issued["prefix"]] = replace(entry, expires_at=time.time() + 3600)
     assert call(client, issued["api_key"]).status_code == 200
 
 
 def test_inactive_org_is_403(
-    client: TestClient, issued: dict[str, str], session_factory: sessionmaker[Session]
+    client: TestClient, issued: dict[str, str], auth_store: FakeAuthStore
 ) -> None:
-    with session_factory() as s:
-        org = s.get(Org, uuid.UUID(issued["org_id"]))
-        assert org is not None
-        org.is_active = False
-        s.commit()
+    org_id = uuid.UUID(issued["org_id"])
+    auth_store.orgs[org_id] = replace(auth_store.orgs[org_id], is_active=False)
     resp = call(client, issued["api_key"])
     assert resp.status_code == 403
     assert resp.json()["error"] == "org_inactive"

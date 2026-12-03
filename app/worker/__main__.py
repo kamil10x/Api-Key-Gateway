@@ -32,16 +32,24 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
 
     reconciler = Reconciler(client, SessionLocal, settle_s=settings.reconcile_settle_seconds)
-    next_reconcile = time.monotonic() + settings.reconcile_interval_seconds
+    interval = settings.reconcile_interval_seconds
+    next_reconcile = time.monotonic() + interval
+    next_sync = time.monotonic()  # first tick: load auth entries that predate this Redis
 
     def tick() -> None:
-        nonlocal next_reconcile
+        nonlocal next_reconcile, next_sync
         rebuilt = reconciler.ensure_epoch()
         if rebuilt is not None:
             log.warning("redis epoch was missing: rebuilt %d counters from postgres", rebuilt)
-        if time.monotonic() >= next_reconcile:
+        now = time.monotonic()
+        if now >= next_sync:
+            fixed = reconciler.sync_auth_state()
+            if fixed.keys or fixed.orgs:
+                log.warning("auth state repaired: %d keys, %d orgs", fixed.keys, fixed.orgs)
+            next_sync = now + interval
+        if now >= next_reconcile:
             reconciler.reconcile_once()
-            next_reconcile = time.monotonic() + settings.reconcile_interval_seconds
+            next_reconcile = now + interval
 
     UsageWorker(
         client,

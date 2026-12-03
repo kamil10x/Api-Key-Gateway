@@ -7,12 +7,15 @@ from sqlalchemy.orm import Session
 from app.core.errors import ConflictError, NotFoundError
 from app.models import Plan
 from app.schemas.admin import PlanCreate
+from app.services import audit_service
 
 
 def create_plan(db: Session, data: PlanCreate) -> Plan:
     plan = Plan(**data.model_dump())
     db.add(plan)
     try:
+        db.flush()
+        audit_service.record(db, "plan.create", target_id=plan.id, payload={"name": plan.name})
         db.commit()
     except IntegrityError as exc:
         # The schema already enforces the CHECK constraints, so the only
