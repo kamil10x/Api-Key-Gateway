@@ -18,3 +18,8 @@ _QUOTES = [
 @router.get("/quote")
 def get_quote(_adm: Annotated[Admission, Depends(admit_request)]) -> dict[str, str]:
     return random.choice(_QUOTES)  # noqa: S311
+
+
+@router.get("/v1/quote/baseline")
+def get_quote_baseline() -> dict[str, str]:
+    return {"quote": "Simplicity is prerequisite for reliability.", "author": "Edsger W. Dijkstra"}
