@@ -1,0 +1,71 @@
+G-1 through nginx, 2026-12-04T13:07:28+00:00
+
+$ docker compose ps
+SERVICE    STATUS                    PORTS
+app1       Up 5 minutes (healthy)    8000/tcp
+app2       Up 5 minutes (healthy)    8000/tcp
+app3       Up 5 minutes (healthy)    8000/tcp
+nginx      Up 4 minutes              0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
+postgres   Up 25 minutes (healthy)   5432/tcp
+redis      Up 25 minutes (healthy)   6379/tcp
+worker     Up 5 minutes              8000/tcp
+
+$ pytest -m compose tests/compose
+============================= test session starts =============================
+platform win32 -- Python 3.13.14, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway\.venv\Scripts\python.exe
+rootdir: C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway
+configfile: pyproject.toml
+plugins: anyio-4.16.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 21 items
+
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[0] round  0: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[1] round  1: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[2] round  2: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[3] round  3: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[4] round  4: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[5] round  5: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[6] round  6: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[7] round  7: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[8] round  8: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[9] round  9: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[10] round 10: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[11] round 11: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[12] round 12: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[13] round 13: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[14] round 14: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[15] round 15: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[16] round 16: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[17] round 17: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[18] round 18: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[19] round 19: 200=20 429=180 other=0 instances=3
+PASSED
+tests/compose/test_multi_instance_limits.py::test_rate_limit_is_exact_across_instances rate test: admitted=30 burst=30 elapsed=0.86s ceiling=31
+PASSED
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 21 passed, 1 warning in 26.06s ========================
