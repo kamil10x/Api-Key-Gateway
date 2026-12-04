@@ -2,7 +2,7 @@ import redis
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.api import quotes
+from app.api import quotes, usage
 from app.api.admin import router as admin_router
 from app.core.errors import register_error_handlers
 from app.core.limiter import EPOCH_KEY
@@ -13,6 +13,7 @@ app = FastAPI(title="API-key Gateway")
 register_error_handlers(app)
 app.include_router(admin_router)
 app.include_router(quotes.router)
+app.include_router(usage.router)
 
 
 @app.get("/healthz")

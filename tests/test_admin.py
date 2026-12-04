@@ -58,6 +58,7 @@ ADMIN_ROUTES = [
     ("POST", f"/admin/orgs/{UNKNOWN_ID}/keys"),
     ("POST", f"/admin/keys/{UNKNOWN_ID}/rotate"),
     ("POST", f"/admin/keys/{UNKNOWN_ID}/revoke"),
+    ("PUT", f"/admin/orgs/{UNKNOWN_ID}/plan"),
 ]
 
 

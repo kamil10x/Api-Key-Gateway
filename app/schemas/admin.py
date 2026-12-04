@@ -16,6 +16,10 @@ class _Response(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class OrgPlanChange(_Request):
+    plan_id: uuid.UUID
+
+
 class PlanCreate(_Request):
     name: str = Field(min_length=1, max_length=64)
     rate_limit_per_second: int = Field(gt=0, le=INT32_MAX)

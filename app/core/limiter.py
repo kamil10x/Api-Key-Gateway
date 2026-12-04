@@ -149,7 +149,7 @@ class Limiter:
         return Admission(
             allowed=allowed,
             reason=reason,
-            remaining=int(out[2]),
+            remaining=max(0, int(out[2])),
             retry_after_s=retry_s,
             stream_id=str(out[4]),
             month=month,

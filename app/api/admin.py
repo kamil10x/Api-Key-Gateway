@@ -16,6 +16,7 @@ from app.schemas.admin import (
     KeyRotated,
     KeyState,
     OrgCreate,
+    OrgPlanChange,
     OrgRead,
     PlanCreate,
     PlanRead,
@@ -48,6 +49,13 @@ def create_org(payload: OrgCreate, db: DbSession, store: StoreDep) -> Org:
 @router.get("/orgs", response_model=list[OrgRead])
 def list_orgs(db: DbSession, limit: Limit = 50, offset: Offset = 0) -> list[Org]:
     return org_service.list_orgs(db, limit, offset)
+
+
+@router.put("/orgs/{org_id}/plan", response_model=OrgRead)
+def change_org_plan(
+    org_id: uuid.UUID, payload: OrgPlanChange, db: DbSession, store: StoreDep
+) -> Org:
+    return org_service.change_plan(db, store, org_id, payload.plan_id)
 
 
 @router.post("/orgs/{org_id}/keys", response_model=KeyCreated, status_code=201)

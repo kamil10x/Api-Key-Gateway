@@ -17,19 +17,21 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
-from app.api import quotes  # noqa: E402
+from app.api import quotes, usage  # noqa: E402
 from app.api.admin import router as admin_router  # noqa: E402
 from app.core.admission import get_limiter  # noqa: E402
 from app.core.auth_store import get_auth_store  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.errors import register_error_handlers  # noqa: E402
 from app.core.limiter import EPOCH_KEY  # noqa: E402
+from app.core.usage_read import get_usage_counter  # noqa: E402
 from app.data.db import get_db  # noqa: E402
 from app.data.redis_client import RedisClient  # noqa: E402
 from app.models import Base  # noqa: E402
 from tests.fakes import (
     AllowAllLimiter,  # noqa: E402
     FakeAuthStore,  # noqa: E402
+    FakeUsageCounter,  # noqa: E402
 )
 
 VALID_PLAN: dict[str, Any] = {
@@ -57,11 +59,16 @@ def auth_store() -> FakeAuthStore:
 
 
 @pytest.fixture
-def app(session_factory: sessionmaker[Session], auth_store: FakeAuthStore) -> FastAPI:
+def app(
+    session_factory: sessionmaker[Session],
+    auth_store: FakeAuthStore,
+    usage_counter: FakeUsageCounter,
+) -> FastAPI:
     application = FastAPI()
     register_error_handlers(application)
     application.include_router(admin_router)
     application.include_router(quotes.router)
+    application.include_router(usage.router)
 
     def override_get_db() -> Iterator[Session]:
         with session_factory() as session:
@@ -70,6 +77,8 @@ def app(session_factory: sessionmaker[Session], auth_store: FakeAuthStore) -> Fa
     application.dependency_overrides[get_db] = override_get_db
     application.dependency_overrides[get_limiter] = lambda: AllowAllLimiter()
     application.dependency_overrides[get_auth_store] = lambda: auth_store
+    application.dependency_overrides[get_usage_counter] = lambda: usage_counter
+
     return application
 
 
@@ -77,6 +86,11 @@ def app(session_factory: sessionmaker[Session], auth_store: FakeAuthStore) -> Fa
 def client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def usage_counter() -> FakeUsageCounter:
+    return FakeUsageCounter()
 
 
 @pytest.fixture

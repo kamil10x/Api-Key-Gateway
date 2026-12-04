@@ -53,3 +53,33 @@ def get_org(db: Session, org_id: uuid.UUID) -> Org:
 def list_orgs(db: Session, limit: int, offset: int) -> list[Org]:
     stmt = select(Org).order_by(Org.created_at, Org.id).limit(limit).offset(offset)
     return list(db.scalars(stmt))
+
+
+def change_plan(db: Session, store: AuthStore, org_id: uuid.UUID, plan_id: uuid.UUID) -> Org:
+    """Move an org to another plan. Takes effect on the next request; usage is untouched (D-13)."""
+    # Row lock serialises concurrent changes for one org (a no-op on SQLite in unit tests).
+    org = db.execute(select(Org).where(Org.id == org_id).with_for_update()).scalar_one_or_none()
+    if org is None:
+        raise NotFoundError("org_not_found", "Organization does not exist")
+    plan = plan_service.get_plan(db, plan_id)  # 404 plan_not_found
+    if org.plan_id == plan.id:
+        return org  # idempotent: same plan is a no-op with no audit row
+    previous = org.plan_id
+    org.plan_id = plan.id
+    try:
+        db.flush()
+        audit_service.record(
+            db,
+            "org.plan_change",
+            org_id=org.id,
+            target_id=org.id,
+            payload={"from": str(previous), "to": str(plan.id)},
+        )
+        # Write-through before commit, under the row lock: Redis down means 503 and nothing changed.
+        store.put_org(entry_for_org(org, plan))
+        db.commit()
+    except AuthStoreUnavailableError as exc:
+        db.rollback()
+        raise store_unavailable_error() from exc
+    db.refresh(org)
+    return org

@@ -121,3 +121,16 @@ class FakeAuthStore:
     def put_org(self, entry: OrgEntry) -> None:
         self._check()
         self.orgs[entry.org_id] = entry
+
+
+class FakeUsageCounter:
+    """In-memory stand-in for the Redis monthly counter."""
+
+    def __init__(self) -> None:
+        self.used: dict[uuid.UUID, int] = {}
+        self.unavailable = False
+
+    def month_used(self, org_id: uuid.UUID, now: datetime) -> int:
+        if self.unavailable:
+            raise LimiterUnavailableError
+        return self.used.get(org_id, 0)
