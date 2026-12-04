@@ -1,14 +1,14 @@
-G-1 through nginx, 2026-12-04T13:07:28+00:00
+G-1 through nginx, 2026-12-04T16:02:19+00:00
 
 $ docker compose ps
-SERVICE    STATUS                    PORTS
-app1       Up 5 minutes (healthy)    8000/tcp
-app2       Up 5 minutes (healthy)    8000/tcp
-app3       Up 5 minutes (healthy)    8000/tcp
-nginx      Up 4 minutes              0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
-postgres   Up 25 minutes (healthy)   5432/tcp
-redis      Up 25 minutes (healthy)   6379/tcp
-worker     Up 5 minutes              8000/tcp
+SERVICE    STATUS                        PORTS
+app1       Up 59 seconds (healthy)       8000/tcp
+app2       Up 59 seconds (healthy)       8000/tcp
+app3       Up About a minute (healthy)   8000/tcp
+nginx      Up 47 seconds                 0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
+postgres   Up 4 minutes (healthy)        5432/tcp
+redis      Up 4 minutes (healthy)        6379/tcp
+worker     Up About a minute             8000/tcp
 
 $ pytest -m compose tests/compose
 ============================= test session starts =============================
@@ -17,7 +17,7 @@ rootdir: C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway
 configfile: pyproject.toml
 plugins: anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
-collecting ... collected 21 items
+collecting ... collected 22 items / 1 deselected / 21 selected
 
 tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[0] round  0: 200=20 429=180 other=0 instances=3
 PASSED
@@ -59,7 +59,7 @@ tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instance
 PASSED
 tests/compose/test_multi_instance_limits.py::test_quota_is_exact_across_instances[19] round 19: 200=20 429=180 other=0 instances=3
 PASSED
-tests/compose/test_multi_instance_limits.py::test_rate_limit_is_exact_across_instances rate test: admitted=30 burst=30 elapsed=0.86s ceiling=31
+tests/compose/test_multi_instance_limits.py::test_rate_limit_is_exact_across_instances rate test: admitted=30 burst=30 elapsed=0.74s ceiling=31
 PASSED
 
 ============================== warnings summary ===============================
@@ -68,4 +68,4 @@ PASSED
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================= 21 passed, 1 warning in 26.06s ========================
+================ 21 passed, 1 deselected, 1 warning in 24.52s =================
