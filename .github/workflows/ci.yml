@@ -19,10 +19,10 @@ jobs:
           --health-retries 5
 
     env:
-      DATABASE_URL: sqlite:///:memory:
-      REDIS_URL: redis://localhost:6379/15
-      KEY_PEPPER: ci-test-pepper-at-least-16-chars
-      ADMIN_TOKEN: ci-test-admin-token-16-chars
+      DATABASE_URL: "sqlite:///:memory:"
+      REDIS_URL: "redis://localhost:6379/15"
+      KEY_PEPPER: "ci-test-pepper-at-least-16-chars"
+      ADMIN_TOKEN: "ci-test-admin-token-16-chars"
 
     steps:
       - uses: actions/checkout@v4
