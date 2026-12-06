@@ -23,7 +23,7 @@ def require_admin(
     if credentials is None:
         raise UnauthorizedError("unauthorized", "Admin credentials required", _WWW_AUTHENTICATE)
 
-    expected = settings.admin_token.encode()
+    expected = settings.admin_token.get_secret_value().encode()
     if expected and hmac.compare_digest(credentials.credentials.encode(), expected):
         return
     if credentials.credentials.startswith(f"{KEY_TAG}_"):

@@ -1,14 +1,14 @@
-G-3 chaos tests through nginx, 2026-12-04T16:33:56+00:00
+G-3 chaos tests through nginx, 2026-12-05T16:28:12+00:00
 
 $ docker compose ps
 SERVICE    STATUS                    PORTS
-app1       Up 32 minutes (healthy)   8000/tcp
-app2       Up 32 minutes (healthy)   8000/tcp
-app3       Up 32 minutes (healthy)   8000/tcp
-nginx      Up 32 minutes             0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
-postgres   Up 36 minutes (healthy)   5432/tcp
-redis      Up 36 minutes (healthy)   6379/tcp
-worker     Up 32 minutes             8000/tcp
+app1       Up 40 minutes (healthy)   8000/tcp
+app2       Up 56 minutes (healthy)   8000/tcp
+app3       Up 56 minutes (healthy)   8000/tcp
+nginx      Up 56 minutes             0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
+postgres   Up 39 minutes (healthy)   5432/tcp
+redis      Up 40 minutes (healthy)   6379/tcp
+worker     Up 40 minutes             8000/tcp
 
 $ pytest -m compose tests/compose/test_g3_chaos.py -s -v
 ============================= test session starts =============================
@@ -17,16 +17,22 @@ rootdir: C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway
 configfile: pyproject.toml
 plugins: anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
-collecting ... collected 3 items
+collecting ... collected 5 items
 
 tests/compose/test_g3_chaos.py::test_g3_kill_app_instance_under_load 
 [kill app1] during={200: 50, 429: 30} after={429: 20}
 PASSED
 tests/compose/test_g3_chaos.py::test_g3_redis_restart_under_load 
-[redis restart] before={200: 15} during={200: 25, 429: 5} after={429: 40}
+[redis restart] before={200: 15} during={200: 19, 503: 3} after={200: 6, 429: 34}
 PASSED
 tests/compose/test_g3_chaos.py::test_g3_redis_wipe_under_load 
 [redis wipe] before={200: 15} during={503: 20} after={200: 25, 429: 15}
+PASSED
+tests/compose/test_g3_chaos.py::test_g3_worker_kill_and_recovery 
+[worker kill] counts={200: 30, 429: 10} pg=(30, 30)
+PASSED
+tests/compose/test_g3_chaos.py::test_g3_postgres_stop_buffering 
+[postgres stop] counts={200: 25, 429: 10} pg=(25, 25)
 PASSED
 
 ============================== warnings summary ===============================
@@ -35,4 +41,4 @@ PASSED
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================== 3 passed, 1 warning in 12.45s ========================
+======================== 5 passed, 1 warning in 28.81s ========================

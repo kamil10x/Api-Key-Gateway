@@ -48,6 +48,40 @@ class KeyLookup:
     entry: KeyEntry | None
 
 
+@dataclass(frozen=True)
+class AuthLookup:
+    ready: bool
+    entry: KeyEntry | None
+    org: OrgEntry | None
+
+
+_LOOKUP_AUTH_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return {0, {}, {}}
+end
+local k = redis.call('HGETALL', KEYS[2])
+if #k == 0 then
+  return {1, {}, {}}
+end
+local org_id = nil
+for i = 1, #k, 2 do
+  if k[i] == 'org_id' then
+    org_id = k[i + 1]
+    break
+  end
+end
+if not org_id then
+  return {1, k, {}}
+end
+local o = redis.call('HGETALL', 'org:' .. org_id)
+return {1, k, o}
+"""
+
+
+def _pairs_to_dict(raw: Sequence[str]) -> dict[str, str]:
+    return dict(zip(raw[0::2], raw[1::2], strict=False))
+
+
 class AuthStoreUnavailableError(Exception):
     """Redis could not be read or written: callers fail closed (D-12)."""
 
@@ -168,6 +202,34 @@ def utc_timestamp(dt: datetime) -> float:
 class RedisAuthStore:
     def __init__(self, client: RedisClient) -> None:
         self._r = client
+        self._lookup_auth = client.register_script(_LOOKUP_AUTH_LUA)
+
+    def lookup_key_and_org(self, prefix: str) -> AuthLookup:
+        """Single Redis round trip: epoch + key hash + org hash."""
+        try:
+            res: Any = self._lookup_auth(keys=[EPOCH_KEY, key_name(prefix)])
+        except redis.RedisError as exc:
+            raise AuthStoreUnavailableError from exc
+        ready = bool(res[0])
+        if not ready:
+            return AuthLookup(ready=False, entry=None, org=None)
+        k_fields = _pairs_to_dict(res[1])
+        if not k_fields:
+            return AuthLookup(ready=True, entry=None, org=None)
+        try:
+            entry = parse_key_fields(prefix, k_fields)
+        except (KeyError, ValueError):
+            log.error("corrupt auth entry for key prefix %s; the next sync repairs it", prefix)
+            return AuthLookup(ready=True, entry=None, org=None)
+        o_fields = _pairs_to_dict(res[2])
+        if not o_fields:
+            return AuthLookup(ready=True, entry=entry, org=None)
+        try:
+            org = parse_org_fields(entry.org_id, o_fields)
+        except (KeyError, ValueError):
+            log.error("corrupt org entry for %s; the next sync repairs it", entry.org_id)
+            return AuthLookup(ready=True, entry=entry, org=None)
+        return AuthLookup(ready=True, entry=entry, org=org)
 
     def lookup_key(self, prefix: str) -> KeyLookup:
         try:

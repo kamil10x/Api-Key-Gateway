@@ -20,9 +20,10 @@ class GeneratedKey:
 
 
 def _pepper() -> bytes:
-    if not settings.key_pepper:
+    pepper = settings.key_pepper.get_secret_value()
+    if not pepper:
         raise RuntimeError("KEY_PEPPER is not configured")
-    return settings.key_pepper.encode()
+    return pepper.encode()
 
 
 def hash_secret(secret: str, pepper: bytes | None = None) -> str:

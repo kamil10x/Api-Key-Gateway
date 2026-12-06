@@ -1,80 +1,125 @@
+"""G-2 (T-01, T-14): Real Compose proof that DB dump, Redis, and logs reveal no usable keys."""
+
 from __future__ import annotations
 
-from sqlalchemy import inspect, select
-from sqlalchemy.orm import Session, sessionmaker
+import os
+import subprocess
+from collections.abc import Callable
 
-from app.core.keys import KEY_TAG, generate_key, hash_secret, parse_key, verify_key
-from app.models.api_key import ApiKey
-from app.models.org import Org
-from app.models.plan import Plan
+import httpx
+import pytest
 
+from tests.compose.conftest import Tenant
 
-def _dump_table_values(session_factory: sessionmaker[Session]) -> list[str]:
-    """Simulate a raw SQL dump of every column in every row of api_keys."""
-    with session_factory() as db:
-        rows = db.scalars(select(ApiKey)).all()
-        columns = [c.key for c in inspect(ApiKey).mapper.column_attrs]
-        dumped: list[str] = []
-        for row in rows:
-            for col in columns:
-                val = getattr(row, col)
-                if val is not None:
-                    dumped.append(str(val))
-        return dumped
+pytestmark = pytest.mark.compose
+
+PG_USER = os.environ.get("POSTGRES_USER", "quota")
+PG_DB = os.environ.get("POSTGRES_DB", "quota")
 
 
-def test_db_dump_no_usable_keys(session_factory: sessionmaker[Session]) -> None:
-    """G-2 (T-01): A full dump of api_keys contains no plaintext secret and
-    cannot be recombined into a usable key."""
-    generated = generate_key()
-    parsed = parse_key(generated.full_key)
-    assert parsed is not None
-    _, secret = parsed
+def _compose(*args: str) -> str:
+    res = subprocess.run(
+        ["docker", "compose", *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout
 
-    with session_factory() as db:
-        plan = Plan(
-            name="g2-plan",
-            rate_limit_per_second=10,
-            burst=20,
-            monthly_quota=1000,
-        )
-        db.add(plan)
-        db.flush()
 
-        org = Org(name="g2-org", plan_id=plan.id)
-        db.add(org)
-        db.flush()
+def _dump_redis() -> str:
+    keys_raw = _compose("exec", "-T", "redis", "redis-cli", "--raw", "KEYS", "*")
+    parts: list[str] = [keys_raw]
+    for key in [k.strip() for k in keys_raw.splitlines() if k.strip()]:
+        ktype = _compose("exec", "-T", "redis", "redis-cli", "--raw", "TYPE", key).strip()
+        if ktype == "string":
+            parts.append(_compose("exec", "-T", "redis", "redis-cli", "--raw", "GET", key))
+        elif ktype == "hash":
+            parts.append(_compose("exec", "-T", "redis", "redis-cli", "--raw", "HGETALL", key))
+        elif ktype == "stream":
+            parts.append(
+                _compose("exec", "-T", "redis", "redis-cli", "--raw", "XRANGE", key, "-", "+")
+            )
+    return "\n".join(parts)
 
-        row = ApiKey(
-            org_id=org.id,
-            prefix=generated.prefix,
-            key_hash=generated.key_hash,
-            label="g2-test",
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        row_id, row_prefix, row_hash = row.id, row.prefix, row.key_hash
 
-    dumped_values = _dump_table_values(session_factory)
-    dumped_blob = "\n".join(dumped_values)
+def test_db_dump_no_usable_keys(http: httpx.Client, make_tenant: Callable[..., Tenant]) -> None:
+    tenant = make_tenant(quota=100, rate=1000, burst=1000)
+    tag, prefix, secret = tenant.api_key.split("_", 2)
 
-    # 1. Plaintext secret and full key never appear anywhere in the DB dump.
-    assert secret not in dumped_blob
-    assert generated.full_key not in dumped_blob
+    # Exercise the real key so it passes through nginx, app, Redis, and worker.
+    ok = http.get("/v1/quote", headers={"Authorization": f"Bearer {tenant.api_key}"})
+    assert ok.status_code == 200
 
-    # 2. Sanity check: the real key verifies against the stored hash.
-    assert verify_key(generated.full_key, row_hash) is True
+    # 1. Full Postgres dump (covers api_keys, audit_log, usage_events, etc.)
+    pg_dump = _compose("exec", "-T", "postgres", "pg_dump", "-U", PG_USER, PG_DB)
+    assert secret not in pg_dump
+    assert tenant.api_key not in pg_dump
 
-    # 3. Replaying any dumped value or obvious recombination fails verification.
-    candidates = [
-        *dumped_values,
-        f"{KEY_TAG}_{row_prefix}_{row_hash}",
-        f"{KEY_TAG}_{row_prefix}_{row_prefix}",
-        f"{KEY_TAG}_{row_prefix}_{row_id}",
-    ]
-    for candidate in candidates:
-        assert verify_key(candidate, row_hash) is False
+    # 2. Redis keys, values, hashes, and usage:events stream
+    redis_dump = _dump_redis()
+    assert secret not in redis_dump
+    assert tenant.api_key not in redis_dump
 
-    # 4. Without the pepper, hashing the real secret cannot reproduce key_hash.
-    assert hash_secret(secret, pepper=b"wrong-pepper") != row_hash
+    # 3. Container logs across all services
+    logs = _compose("logs", "--no-color")
+    assert secret not in logs
+    assert tenant.api_key not in logs
+
+    for env_name in ("ADMIN_TOKEN", "KEY_PEPPER"):
+        val = _compose("exec", "-T", "app1", "printenv", env_name).strip()
+        assert val, f"{env_name} is empty in app1; cannot verify leak check"
+        assert val not in pg_dump, f"{env_name} leaked in pg_dump"
+        assert val not in redis_dump, f"{env_name} leaked in Redis"
+        assert val not in logs, f"{env_name} leaked in compose logs"
+
+    # 3. Container logs across all services
+    logs = _compose("logs", "--no-color")
+    assert secret not in logs
+    assert tenant.api_key not in logs
+
+    # 4. Replay what an attacker with a DB dump has: qk_<prefix>_<key_hash>
+    key_hash = _compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-U",
+        PG_USER,
+        "-d",
+        PG_DB,
+        "-tAc",
+        f"SELECT key_hash FROM api_keys WHERE prefix = '{prefix}'",
+    ).strip()
+    assert key_hash, "Expected key_hash row in Postgres api_keys"
+
+    for candidate in (
+        key_hash,
+        f"{tag}_{prefix}_{key_hash}",
+        f"{tag}_{prefix}_{prefix}",
+    ):
+        resp = http.get("/v1/quote", headers={"Authorization": f"Bearer {candidate}"})
+        assert resp.status_code == 401, f"Replay candidate unexpectedly returned {resp.status_code}"
+
+    audit_rows = _compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-U",
+        PG_USER,
+        "-d",
+        PG_DB,
+        "-tAc",
+        "SELECT COUNT(*) FROM audit_log",
+    ).strip()
+
+    print(
+        "\n[G-2 summary]\n"
+        f"  pg_dump_bytes={len(pg_dump)} (audit_log_rows={audit_rows})\n"
+        f"  redis_dump_bytes={len(redis_dump)}\n"
+        f"  compose_logs_bytes={len(logs)}\n"
+        "  secret_matches=0, api_key_matches=0\n"
+        f"  replay_status=401 (tested raw key_hash, {tag}_{prefix}_<key_hash>, "
+        f"{tag}_{prefix}_{prefix})"
+    )

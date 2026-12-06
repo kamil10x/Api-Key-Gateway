@@ -35,8 +35,8 @@ services:
 
   redis:
     image: redis:7
-    # Durability settings from DESIGN D-11.
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction"]
+    # Durability settings from DESIGN D-11 (switch to "always" for zero-loss on hard crash).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     volumes:
       - redisdata:/data
     healthcheck:
@@ -74,6 +74,7 @@ services:
         condition: service_healthy
       app3:
         condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:

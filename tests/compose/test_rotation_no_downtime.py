@@ -32,9 +32,10 @@ def test_rotation_no_downtime_under_load(
 
     def _caller() -> None:
         while not stop.is_set():
-            key = new_api_key[0] if new_api_key else old_api_key
+            is_new = bool(new_api_key)
+            key = new_api_key[0] if is_new else old_api_key
             r = http.get("/v1/quote", headers={"Authorization": f"Bearer {key}"})
-            if new_api_key:
+            if is_new:
                 new_counts[r.status_code] += 1
             else:
                 old_counts[r.status_code] += 1

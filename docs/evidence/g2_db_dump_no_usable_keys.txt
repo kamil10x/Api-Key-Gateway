@@ -1,4 +1,4 @@
-G-2 DB dump no usable keys, 2026-12-04T16:14:38+00:00
+G-2 DB dump no usable keys, 2026-12-05T16:36:02+00:00
 
 $ pytest tests/compose/test_db_dump_no_usable_keys.py -s -v
 ============================= test session starts =============================
@@ -9,12 +9,48 @@ plugins: anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
 collecting ... collected 1 item
 
-tests/compose/test_db_dump_no_usable_keys.py::test_db_dump_no_usable_keys PASSED
+tests/compose/test_db_dump_no_usable_keys.py::test_db_dump_no_usable_keys FAILED
 
+================================== FAILURES ===================================
+_________________________ test_db_dump_no_usable_keys _________________________
+
+http = <httpx.Client object at 0x000001F2BB382510>
+make_tenant = <function make_tenant.<locals>._make at 0x000001F2BB49FA60>
+
+    def test_db_dump_no_usable_keys(http: httpx.Client, make_tenant: Callable[..., Tenant]) -> None:
+        tenant = make_tenant(quota=100, rate=1000, burst=1000)
+        tag, prefix, secret = tenant.api_key.split("_", 2)
+    
+        # Exercise the real key so it passes through nginx, app, Redis, and worker.
+        ok = http.get("/v1/quote", headers={"Authorization": f"Bearer {tenant.api_key}"})
+        assert ok.status_code == 200
+    
+        # 1. Full Postgres dump (covers api_keys, audit_log, usage_events, etc.)
+        pg_dump = _compose("exec", "-T", "postgres", "pg_dump", "-U", PG_USER, PG_DB)
+        assert secret not in pg_dump
+        assert tenant.api_key not in pg_dump
+    
+        # 2. Redis keys, values, hashes, and usage:events stream
+        redis_dump = _dump_redis()
+        assert secret not in redis_dump
+        assert tenant.api_key not in redis_dump
+    
+        for env_name in ("ADMIN_TOKEN", "KEY_PEPPER"):
+            val = os.environ.get(env_name, "")
+            if val:
+                assert val not in pg_dump, f"{env_name} leaked in pg_dump"
+                assert val not in redis_dump, f"{env_name} leaked in Redis"
+>               assert val not in logs, f"{env_name} leaked in compose logs"
+                                  ^^^^
+E               UnboundLocalError: cannot access local variable 'logs' where it is not associated with a value
+
+tests\compose\test_db_dump_no_usable_keys.py:69: UnboundLocalError
 ============================== warnings summary ===============================
 .venv\Lib\site-packages\fastapi\testclient.py:1
   C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================== 1 passed, 1 warning in 0.38s =========================
+=========================== short test summary info ===========================
+FAILED tests/compose/test_db_dump_no_usable_keys.py::test_db_dump_no_usable_keys
+================== 1 failed, 1 warning in 450.31s (0:07:30) ===================

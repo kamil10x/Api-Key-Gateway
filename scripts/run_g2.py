@@ -22,6 +22,8 @@ def main() -> int:
             sys.executable,
             "-m",
             "pytest",
+            "-m",
+            "compose",
             TEST_PATH,
             "-s",
             "-v",

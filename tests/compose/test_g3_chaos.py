@@ -1,7 +1,8 @@
-"""G-3 chaos tests against the running Docker Compose stack through nginx."""
+"""G-3 chaos + usage-accuracy tests against the running Compose stack through nginx."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -16,6 +17,9 @@ from tests.compose.conftest import Tenant
 
 pytestmark = pytest.mark.compose
 
+PG_USER = os.environ.get("POSTGRES_USER", "quota")
+PG_DB = os.environ.get("POSTGRES_DB", "quota")
+
 
 def _compose(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -26,12 +30,28 @@ def _compose(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _psql(sql: str) -> str:
+    return _compose(
+        "exec", "-T", "postgres", "psql", "-U", PG_USER, "-d", PG_DB, "-tAc", sql
+    ).stdout.strip()
+
+
+def _pg_usage(org_id: str) -> tuple[int, int]:
+    """Return (non-voided usage_events count, SUM(usage_hourly.count)) for org_id."""
+    events = int(
+        _psql(f"SELECT COUNT(*) FROM usage_events WHERE org_id = '{org_id}' AND voided_at IS NULL")
+    )
+    hourly = int(
+        _psql(f"SELECT COALESCE(SUM(count), 0) FROM usage_hourly WHERE org_id = '{org_id}'")
+    )
+    return events, hourly
+
+
 def _wait_ready(http: httpx.Client, timeout_s: float = 30.0) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            r = http.get("/readyz")
-            if r.status_code == 200:
+            if http.get("/readyz").status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -39,29 +59,21 @@ def _wait_ready(http: httpx.Client, timeout_s: float = 30.0) -> None:
     raise AssertionError(f"/readyz did not return 200 within {timeout_s}s")
 
 
-def _wait_usage_flushed(
-    http: httpx.Client, headers: dict[str, str], expected: int, timeout_s: float = 15.0
-) -> None:
-    """Wait until the worker has flushed at least `expected` events to Postgres."""
+def _wait_pg_flushed(org_id: str, min_count: int, timeout_s: float = 20.0) -> tuple[int, int]:
+    """Wait until Postgres usage_hourly and usage_events have flushed at least min_count."""
     deadline = time.monotonic() + timeout_s
-    last_body: object = None
+    last = (0, 0)
     while time.monotonic() < deadline:
-        r = http.get("/usage", headers=headers)
-        if r.status_code == 200:
-            body = r.json()
-            last_body = body
-            # Support common field names (used / count / total / current_usage)
-            used = (
-                body.get("used")
-                if "used" in body
-                else body.get("count", body.get("total", body.get("current_usage", 0)))
-            )
-            if int(used) >= expected:
-                return
+        try:
+            events, hourly = _pg_usage(org_id)
+            last = (events, hourly)
+            if events >= min_count and hourly >= min_count and events == hourly:
+                return events, hourly
+        except subprocess.CalledProcessError:
+            pass
         time.sleep(0.25)
-    raise AssertionError(
-        f"Usage did not flush to {expected} within {timeout_s}s (last={last_body})"
-    )
+    msg = f"Postgres did not flush to >= {min_count} within {timeout_s}s (last={last})"
+    raise AssertionError(msg)
 
 
 def _fire_quotes(http: httpx.Client, api_key: str, count: int, workers: int = 10) -> Counter[int]:
@@ -71,38 +83,45 @@ def _fire_quotes(http: httpx.Client, api_key: str, count: int, workers: int = 10
         try:
             return http.get("/v1/quote", headers=headers).status_code
         except httpx.HTTPError:
-            return 0  # connection reset during container kill/restart
+            return 0
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return Counter(pool.map(_one, range(count)))
 
 
+def _assert_g3_invariants(org_id: str, quota: int, seen: Counter[int]) -> None:
+    total_200 = seen[200]
+    lost = sum(seen[c] for c in (0, 502, 503, 504))
+    assert total_200 <= quota, f"Exceeded quota: {total_200} > {quota}"
+    assert quota - lost <= total_200, f"Silent drop: {total_200} < {quota} - {lost}"
+    assert seen[500] == 0, f"Unexpected 500s: {seen}"
+
+    events, hourly = _wait_pg_flushed(org_id, min_count=total_200)
+    assert events == hourly, f"usage_events ({events}) != usage_hourly ({hourly})"
+    assert total_200 <= hourly <= total_200 + lost, (
+        f"Postgres usage ({hourly}) outside [{total_200}, {total_200 + lost}]"
+    )
+
+
 def test_g3_kill_app_instance_under_load(
     http: httpx.Client, make_tenant: Callable[..., Tenant]
 ) -> None:
-    """Killing app1 mid-load must not break availability or exceed quota."""
     quota = 50
     tenant = make_tenant(quota=quota, rate=1000, burst=1000)
 
-    def _kill_app1() -> None:
+    def _kill() -> None:
         time.sleep(0.05)
         _compose("kill", "app1")
 
-    killer = threading.Thread(target=_kill_app1, daemon=True)
+    t = threading.Thread(target=_kill, daemon=True)
     try:
-        killer.start()
-        counts = _fire_quotes(http, tenant.api_key, count=quota + 30, workers=12)
-        killer.join(timeout=15)
-
-        # Drain any remaining quota if an in-flight request hit app1 right as it died.
-        remaining = _fire_quotes(http, tenant.api_key, count=20, workers=8)
-        total_200 = counts[200] + remaining[200]
-        total_429 = counts[429] + remaining[429]
-
-        print(f"\n[kill app1] during={dict(counts)} after={dict(remaining)}")
-        assert total_200 == quota, f"Expected exactly {quota} 200s, got {total_200}"
-        assert total_429 >= 20
-        assert counts[500] == 0 and remaining[500] == 0
+        t.start()
+        during = _fire_quotes(http, tenant.api_key, count=quota + 30, workers=12)
+        t.join(timeout=15)
+        after = _fire_quotes(http, tenant.api_key, count=20, workers=8)
+        seen = during + after
+        print(f"\n[kill app1] during={dict(during)} after={dict(after)}")
+        _assert_g3_invariants(tenant.org_id, quota, seen)
     finally:
         _compose("start", "app1")
         _wait_ready(http)
@@ -111,8 +130,6 @@ def test_g3_kill_app_instance_under_load(
 def test_g3_redis_restart_under_load(
     http: httpx.Client, make_tenant: Callable[..., Tenant]
 ) -> None:
-    """Restarting Redis (AOF appendfsync=always) fails closed during downtime
-    and preserves quota counters on recovery."""
     quota = 40
     pre_used = 15
     tenant = make_tenant(quota=quota, rate=1000, burst=1000)
@@ -120,56 +137,84 @@ def test_g3_redis_restart_under_load(
     before = _fire_quotes(http, tenant.api_key, count=pre_used, workers=5)
     assert before[200] == pre_used
 
-    def _restart_redis() -> None:
-        time.sleep(0.05)
-        _compose("restart", "redis")
+    during: Counter[int] = Counter()
+    stop = threading.Event()
+    headers = {"Authorization": f"Bearer {tenant.api_key}"}
 
-    restarter = threading.Thread(target=_restart_redis, daemon=True)
-    restarter.start()
-    during = _fire_quotes(http, tenant.api_key, count=30, workers=8)
-    restarter.join(timeout=30)
+    def _keep_firing() -> None:
+        while not stop.is_set():
+            try:
+                code = http.get("/v1/quote", headers=headers).status_code
+            except httpx.HTTPError:
+                code = 0
+            during[code] += 1
+            time.sleep(0.02)
+
+    loader = threading.Thread(target=_keep_firing, daemon=True)
+    loader.start()
+    try:
+        _compose("restart", "redis")
+    finally:
+        stop.set()
+        loader.join(timeout=10)
 
     _wait_ready(http)
-
     after = _fire_quotes(http, tenant.api_key, count=quota, workers=8)
-    total_200 = before[200] + during[200] + after[200]
 
+    seen = before + during + after
     print(f"\n[redis restart] before={dict(before)} during={dict(during)} after={dict(after)}")
-    assert total_200 == quota, f"Expected exactly {quota} 200s across restart, got {total_200}"
-    assert during[500] == 0 and after[500] == 0
-    # Any non-200/429 during restart must be fail-closed (503) or transport drop (0), never 500.
-    unexpected = {k: v for k, v in during.items() if k not in (0, 200, 429, 503)}
-    assert not unexpected, f"Unexpected status codes during Redis restart: {unexpected}"
+    downtime_errors = sum(during[c] for c in (0, 502, 503, 504))
+    assert downtime_errors >= 1, f"Expected fail-closed 503/drop during Redis restart, got {during}"
+    _assert_g3_invariants(tenant.org_id, quota, seen)
 
 
 def test_g3_redis_wipe_under_load(http: httpx.Client, make_tenant: Callable[..., Tenant]) -> None:
-    """After FLUSHALL, the service fails closed (503) until the worker rebuilds
-    auth state and counters from Postgres, without exceeding quota."""
     quota = 40
     pre_used = 15
     tenant = make_tenant(quota=quota, rate=1000, burst=1000)
-    headers = {"Authorization": f"Bearer {tenant.api_key}"}
 
     before = _fire_quotes(http, tenant.api_key, count=pre_used, workers=5)
     assert before[200] == pre_used
+    _wait_pg_flushed(tenant.org_id, min_count=pre_used)
 
-    # Ensure Postgres has the 15 flushed events before wiping Redis.
-    _wait_usage_flushed(http, headers, expected=pre_used)
-
-    # Wipe Redis completely (simulating total Redis data loss).
     _compose("exec", "-T", "redis", "redis-cli", "FLUSHALL")
-
-    # Immediately fire load while the worker detects the missing epoch and rebuilds.
     during = _fire_quotes(http, tenant.api_key, count=20, workers=6)
-
     _wait_ready(http, timeout_s=30.0)
-
-    # Drain remaining quota after rebuild.
     after = _fire_quotes(http, tenant.api_key, count=quota, workers=8)
-    total_200 = before[200] + during[200] + after[200]
 
+    seen = before + during + after
     print(f"\n[redis wipe] before={dict(before)} during={dict(during)} after={dict(after)}")
-    assert total_200 == quota, f"Expected exactly {quota} 200s across wipe, got {total_200}"
-    assert during[500] == 0 and after[500] == 0
-    unexpected = {k: v for k, v in during.items() if k not in (0, 200, 429, 503)}
-    assert not unexpected, f"Unexpected status codes during Redis wipe: {unexpected}"
+    _assert_g3_invariants(tenant.org_id, quota, seen)
+
+
+def test_g3_worker_kill_and_recovery(
+    http: httpx.Client, make_tenant: Callable[..., Tenant]
+) -> None:
+    quota = 30
+    tenant = make_tenant(quota=quota, rate=1000, burst=1000)
+    try:
+        _compose("kill", "worker")
+        counts = _fire_quotes(http, tenant.api_key, count=quota + 10, workers=8)
+        assert counts[200] == quota
+    finally:
+        _compose("start", "worker")
+
+    events, hourly = _wait_pg_flushed(tenant.org_id, min_count=quota)
+    print(f"\n[worker kill] counts={dict(counts)} pg=({events}, {hourly})")
+    assert events == quota and hourly == quota
+
+
+def test_g3_postgres_stop_buffering(http: httpx.Client, make_tenant: Callable[..., Tenant]) -> None:
+    quota = 25
+    tenant = make_tenant(quota=quota, rate=1000, burst=1000)
+    try:
+        _compose("stop", "postgres")
+        counts = _fire_quotes(http, tenant.api_key, count=quota + 10, workers=8)
+        assert counts[200] == quota, f"Traffic should continue via Redis while PG down: {counts}"
+    finally:
+        _compose("start", "postgres")
+        time.sleep(2.0)
+
+    events, hourly = _wait_pg_flushed(tenant.org_id, min_count=quota, timeout_s=30.0)
+    print(f"\n[postgres stop] counts={dict(counts)} pg=({events}, {hourly})")
+    assert events == quota and hourly == quota

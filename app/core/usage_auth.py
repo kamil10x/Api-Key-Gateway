@@ -33,7 +33,7 @@ def _bearer(authorization: str | None) -> str | None:
 
 
 def _is_admin_token(raw: str) -> bool:
-    expected = settings.admin_token
+    expected = settings.admin_token.get_secret_value()
     return bool(expected) and hmac.compare_digest(raw.encode(), expected.encode())
 
 

@@ -7,7 +7,12 @@ from typing import Annotated
 
 from fastapi import Depends, Header
 
-from app.core.auth_store import AuthStore, AuthStoreUnavailableError, get_auth_store
+from app.core.auth_store import (
+    AuthStore,
+    AuthStoreUnavailableError,
+    RedisAuthStore,
+    get_auth_store,
+)
 from app.core.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
 from app.core.keys import hash_secret, parse_key, verify_key
 from app.core.limiter import Limits
@@ -58,26 +63,45 @@ def authenticate_api_key(
         raise _invalid()
     prefix, _ = parsed
 
-    try:
-        lookup = store.lookup_key(prefix)
-    except AuthStoreUnavailableError as exc:
-        raise _unavailable() from exc
-    if not lookup.ready:  # Redis lost its data: not rebuilt yet, so a miss proves nothing
-        raise _unavailable()
+    if isinstance(store, RedisAuthStore):
+        try:
+            full = store.lookup_key_and_org(prefix)
+        except AuthStoreUnavailableError as exc:
+            raise _unavailable() from exc
+        if not full.ready:  # Redis lost its data: not rebuilt yet, so a miss proves nothing
+            raise _unavailable()
 
-    entry = lookup.entry
-    if entry is None:
-        verify_key(raw, _dummy_hash())  # burn equal HMAC time for unknown prefixes
-        raise _invalid()
-    if not verify_key(raw, entry.key_hash):
-        raise _invalid()
-    if entry.expires_at is not None and entry.expires_at <= time.time():
-        raise _invalid()  # rotating_out key past its grace window: exact, no timer needed
+        entry = full.entry
+        if entry is None:
+            verify_key(raw, _dummy_hash())  # burn equal HMAC time for unknown prefixes
+            raise _invalid()
+        if not verify_key(raw, entry.key_hash):
+            raise _invalid()
+        if entry.expires_at is not None and entry.expires_at <= time.time():
+            raise _invalid()  # rotating_out key past its grace window: exact, no timer needed
+        org = full.org
+    else:
+        try:
+            lookup = store.lookup_key(prefix)
+        except AuthStoreUnavailableError as exc:
+            raise _unavailable() from exc
+        if not lookup.ready:
+            raise _unavailable()
 
-    try:
-        org = store.get_org(entry.org_id)
-    except AuthStoreUnavailableError as exc:
-        raise _unavailable() from exc
+        entry = lookup.entry
+        if entry is None:
+            verify_key(raw, _dummy_hash())
+            raise _invalid()
+        if not verify_key(raw, entry.key_hash):
+            raise _invalid()
+        if entry.expires_at is not None and entry.expires_at <= time.time():
+            raise _invalid()
+
+        try:
+            org = store.get_org(entry.org_id)
+        except AuthStoreUnavailableError as exc:
+            raise _unavailable() from exc
+
     if org is None:  # key entry without org entry: inconsistent, the worker sync repairs it
         log.error("org entry missing for key %s", entry.key_id)
         raise _unavailable()

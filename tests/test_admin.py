@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -45,7 +46,7 @@ def client(session_factory: sessionmaker[Session]) -> Iterator[TestClient]:
 
 @pytest.fixture
 def auth() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_token}"}
+    return {"Authorization": f"Bearer {settings.admin_token.get_secret_value()}"}
 
 
 # --- admin auth (T-11) -------------------------------------------------------
@@ -86,7 +87,7 @@ def test_admin_routes_reject_api_keys_with_403(client: TestClient, method: str, 
 def test_empty_admin_token_fails_closed(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(settings, "admin_token", "")
+    monkeypatch.setattr(settings, "admin_token", SecretStr(""))
     resp = client.get("/admin/plans", headers={"Authorization": "Bearer anything"})
     assert resp.status_code == 401
 

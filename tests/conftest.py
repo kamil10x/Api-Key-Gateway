@@ -95,7 +95,7 @@ def usage_counter() -> FakeUsageCounter:
 
 @pytest.fixture
 def auth() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_token}"}
+    return {"Authorization": f"Bearer {settings.admin_token.get_secret_value()}"}
 
 
 @pytest.fixture
