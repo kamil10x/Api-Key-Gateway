@@ -2,37 +2,33 @@ import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-os.environ.setdefault("KEY_PEPPER", "test-pepper")
+os.environ.setdefault("KEY_PEPPER", "test-pepper-123456")
 os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
 
-from collections.abc import Iterator  # noqa: E402
-from typing import Any  # noqa: E402
-from urllib.parse import urlsplit  # noqa: E402
+from collections.abc import Iterator
+from typing import Any
+from urllib.parse import urlsplit
 
-import pytest  # noqa: E402
-import redis  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
-from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
-from sqlalchemy.pool import StaticPool  # noqa: E402
+import pytest
+import redis
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app.api import quotes, usage  # noqa: E402
-from app.api.admin import router as admin_router  # noqa: E402
-from app.core.admission import get_limiter  # noqa: E402
-from app.core.auth_store import get_auth_store  # noqa: E402
-from app.core.config import settings  # noqa: E402
-from app.core.errors import register_error_handlers  # noqa: E402
-from app.core.limiter import EPOCH_KEY  # noqa: E402
-from app.core.usage_read import get_usage_counter  # noqa: E402
-from app.data.db import get_db  # noqa: E402
-from app.data.redis_client import RedisClient  # noqa: E402
-from app.models import Base  # noqa: E402
-from tests.fakes import (
-    AllowAllLimiter,  # noqa: E402
-    FakeAuthStore,  # noqa: E402
-    FakeUsageCounter,  # noqa: E402
-)
+from app.api import quotes, usage
+from app.api.admin import router as admin_router
+from app.core.admission import get_limiter
+from app.core.auth_store import get_auth_store
+from app.core.config import settings
+from app.core.errors import register_error_handlers
+from app.core.limiter import EPOCH_KEY
+from app.core.usage_read import get_usage_counter
+from app.data.db import get_db
+from app.data.redis_client import RedisClient
+from app.models import Base
+from tests.fakes import AllowAllLimiter, FakeAuthStore, FakeUsageCounter
 
 VALID_PLAN: dict[str, Any] = {
     "name": "pro",

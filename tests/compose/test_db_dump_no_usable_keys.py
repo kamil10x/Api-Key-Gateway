@@ -78,6 +78,13 @@ def test_db_dump_no_usable_keys(http: httpx.Client, make_tenant: Callable[..., T
     assert secret not in logs
     assert tenant.api_key not in logs
 
+    for env_name in ("ADMIN_TOKEN", "KEY_PEPPER"):
+        val = _compose("exec", "-T", "app1", "printenv", env_name).strip()
+        assert val, f"{env_name} is empty in app1; cannot verify leak check"
+        assert val not in pg_dump, f"{env_name} leaked in pg_dump"
+        assert val not in redis_dump, f"{env_name} leaked in Redis"
+        assert val not in logs, f"{env_name} leaked in compose logs"
+
     # 4. Replay what an attacker with a DB dump has: qk_<prefix>_<key_hash>
     key_hash = _compose(
         "exec",

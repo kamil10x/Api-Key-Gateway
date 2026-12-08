@@ -1,4 +1,4 @@
-import random
+import secrets
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -17,7 +17,7 @@ _QUOTES = [
 
 @router.get("/quote")
 def get_quote(_adm: Annotated[Admission, Depends(admit_request)]) -> dict[str, str]:
-    return random.choice(_QUOTES)  # noqa: S311
+    return secrets.choice(_QUOTES)
 
 
 @router.get("/quote/baseline")

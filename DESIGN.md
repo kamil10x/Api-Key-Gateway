@@ -1,6 +1,6 @@
 # DESIGN.md: Quota Gateway for the Quotes API
 
-> **Status:** v4, 2026-12-05. Synced to the code through D21. All planned components are built: admin endpoints, key hashing, rotation and revocation, the Redis-only request path, the atomic limiter, the usage pipeline (stream, worker, hourly rollup), `GET /usage`, plan changes, and the Compose stack with three instances behind nginx. G-1, G-2 and G-3 are proven by passing tests (Appendix B). G-4 was measured: it **passes with `appendfsync everysec` and fails by about 1.4 ms with `appendfsync always`** on the reference machine (section 21, decision D-11).
+> **Status:** v5, 2026-12-08. Synced to the code through D21 and the 2026-12-08 review fixes (Appendix D). All planned components are built: admin endpoints, key hashing, rotation and revocation, the Redis-only request path, the atomic limiter, the usage pipeline (stream, worker, hourly rollup), `GET /usage`, plan changes, and the Compose stack with three instances behind nginx. G-1, G-2 and G-3 are proven by passing tests (Appendix B). G-4 was measured: it **passes with `appendfsync everysec` and fails by about 1.4 ms with `appendfsync always`** on the reference machine (section 21, decision D-11).
 >
 > | Document | Content |
 > |---|---|
@@ -62,7 +62,7 @@ In one sentence: *an atomic, Redis-based admission step in front of a trivial ha
 | NFR-04 | Usage accuracy | never undercount; overcount <= in-flight at crash; with `appendfsync everysec` a hard crash or power loss can additionally lose up to about 1 s of admissions (D-11) | Brief G-3, stated precisely by us (D-10) |
 | NFR-05 | Revocation delay | <= 1 s on all instances | **Assumption** (D-09) |
 | NFR-06 | Report freshness | `remaining` real time; series lag < 1 s target, alert at 30 s | **Assumption** (Q-17) |
-| NFR-07 | Maintainability | ruff and mypy (strict) clean on every push; the few inline suppressions are listed in LIMITATIONS.md | Brief S-1 |
+| NFR-07 | Maintainability | ruff and mypy (strict) clean on every push; no inline suppressions (`# noqa`, `# type: ignore`) in the code or the tests | Brief S-1 |
 | NFR-08 | Reproducibility | `docker compose up` starts the system | Brief S-1 |
 | NFR-09 | Availability | no SLA stated; behavior under dependency failure defined in section 18 | Brief is silent |
 
@@ -180,7 +180,7 @@ flowchart LR
 
 | Component | Responsibility | State |
 |---|---|---|
-| nginx | Distribute traffic; assign a unique `X-Request-ID` (overwriting any client value); retry a failed GET on another instance | none |
+| nginx | Distribute traffic; assign a unique `X-Request-ID` (overwriting any client value); retry a failed GET on another instance; return 404 for the G-4 baseline route | none |
 | API instance (FastAPI) | Authenticate, run the limiter, serve the quote, admin and usage endpoints | none |
 | Redis | Auth entries, plan limits, token buckets, monthly counters, request markers, usage stream | derived, rebuildable (D-11) |
 | Worker | Stream to Postgres idempotently; hourly rollup; reconcile and sync jobs | none |
@@ -238,7 +238,7 @@ All six tables are built; migrations are under `alembic/versions/`.
 | Endpoint | Auth | Purpose | Built |
 |---|---|---|---|
 | `GET /v1/quote` | API key | The protected quote (fixed by contract) | D12, limiter D13, Redis auth D18 |
-| `GET /v1/quote/baseline` | none | The same handler with no auth or limiter; exists only so G-4 has a baseline (see LIMITATIONS.md) | G-4 work |
+| `GET /v1/quote/baseline` | none | The same handler with no auth or limiter; exists only so G-4 has a baseline. The shipped `nginx/nginx.conf` returns 404 for it, so it is not reachable through the load balancer (see LIMITATIONS.md) | G-4 work |
 | `GET /usage` | API key or admin token | Usage and remaining quota (fixed by contract) | D19 |
 | `POST /admin/plans` | Admin | Create a plan | D11 |
 | `GET /admin/plans` | Admin | List plans | D11 |
@@ -453,14 +453,14 @@ The "Evidence" column names the G-3 chaos test (`tests/compose/test_g3_chaos.py`
 | Admin access | Static token, constant-time compare, empty token rejects everything, audited; restrict admin routes to an internal network at the LB (T-11) |
 | Tenant isolation | `org_id` on every row; the customer's organization comes from the key, never a parameter (D-21) |
 | Server secrets | `KEY_PEPPER` and `ADMIN_TOKEN` are `SecretStr` (never printed by the settings repr); each must be at least 16 characters or the service refuses to start (D-29) |
-| Logging | `Authorization` and admin token redacted; no secrets in `audit_log` (T-14); the G-2 test scans all Compose logs for the test key |
+| Logging | `Authorization` and admin token redacted; no secrets in `audit_log` (T-14); the G-2 test scans all Compose logs for the test key and for the server secrets |
 | Config secrets | `.env.example` has placeholders only; real values come from the environment |
 | Duplicate trust | `X-Request-ID` trusted only because instances are not directly reachable (A-12) |
 | Transport | TLS terminates at the load balancer (out of scope) |
 
 ## 20. Testing strategy
 
-**Rule:** a guarantee is claimed only when its test passes. Layers: unit (hashing, retry-after math), SQLite-backed API tests, real-Redis limiter tests, Compose tests through nginx (`tests/compose/`, marker `compose`), chaos (kill an instance, Redis, worker or Postgres under load), performance (k6). The default `pytest` run (184 tests on 2026-12-05) deselects the Compose tests; CI runs both in separate jobs.
+**Rule:** a guarantee is claimed only when its test passes. Layers: unit (hashing, retry-after math), SQLite-backed API tests, real-Redis limiter tests, Compose tests through nginx (`tests/compose/`, marker `compose`), chaos (kill an instance, Redis, worker or Postgres under load), performance (k6). The default `pytest` run (184 tests on 2026-12-08) deselects the Compose tests (28); CI runs both in separate jobs.
 
 **Guarantee tests**
 
@@ -468,7 +468,7 @@ The "Evidence" column names the G-3 chaos test (`tests/compose/test_g3_chaos.py`
 |---|---|---|---|
 | G-1 | `test_quota_is_exact_across_instances` | 3 instances behind nginx; 200 concurrent requests at an allowance of 20; exactly 20 x 200 and 180 x `quota_exceeded`; all instances served; `/usage` shows 20; repeated for 20 rounds | Proven |
 | G-1 | `test_rate_limit_is_exact_across_instances` | Burst 30, rate 1: admitted between `burst` and `burst + floor(rate x elapsed) + 1`; every other rejection is `rate_limited` | Proven |
-| G-2 | `test_db_dump_no_usable_keys` (compose) | Full `pg_dump` (15.6 MB, 230 audit rows), Redis dump and all Compose logs (34 MB) contain neither the secret nor the key; the raw `key_hash`, `qk_<prefix>_<key_hash>` and `qk_<prefix>_<prefix>` all get 401 | Proven (`docs/evidence/g2_db_dump_no_usable_keys.txt`) |
+| G-2 | `test_db_dump_no_usable_keys` (compose) | Full `pg_dump`, a dump of the Redis string, hash and stream values, and all Compose logs contain neither the secret nor the key (0 secret matches, 0 key matches); `ADMIN_TOKEN` and `KEY_PEPPER` appear in none of them; the raw `key_hash`, `qk_<prefix>_<key_hash>` and `qk_<prefix>_<prefix>` all get 401 | Proven (`docs/evidence/g2_db_dump_no_usable_keys.txt`) |
 | G-2 | `tests/test_keys.py` | The stored column never holds the secret; a different pepper gives a different hash | Proven |
 | G-3 | `test_g3_kill_app_instance_under_load` | Kill an instance mid-load; exactly the quota admitted, no 500 | Proven |
 | G-3 | `test_g3_redis_restart_under_load` | Restart Redis under load; some 503, never 500; admitted across the restart equals the quota exactly | Proven |
@@ -482,7 +482,7 @@ The five chaos tests passed three consecutive runs on 2026-12-05 with identical 
 
 **Further tests from the Week 1 contract**
 
-|| Threat or requirement | Test | Criterion |
+| Threat or requirement | Test | Criterion |
 |---|---|---|
 | T-02 | `test_revoke_is_immediate_and_idempotent` | Next request on every instance is 401; <= 1 s |
 | T-05 | `test_rate_limited_response`, `test_burst_then_429` | Admitted <= burst + rate x duration; Retry-After accurate |
@@ -502,7 +502,7 @@ The five chaos tests passed three consecutive runs on 2026-12-05 with identical 
 
 ## 21. Performance validation
 
-**Target (G-4):** limiter overhead < 10 ms p95 at 200 rps constant. **Definition (C-05):** p95 of `GET /v1/quote` minus p95 of an unprotected baseline route (`GET /v1/quote/baseline`, same handler, no auth or limiter) under identical conditions.
+**Target (G-4):** limiter overhead < 10 ms p95 at 200 rps constant. **Definition (C-05):** p95 of `GET /v1/quote` minus p95 of an unprotected baseline route (`GET /v1/quote/baseline`, same handler, no auth or limiter) under identical conditions. The shipped `nginx/nginx.conf` returns 404 for the baseline route; the reported runs were taken with that route reachable, so reproducing them means lifting the block for the duration of a run and restoring it afterwards.
 
 **Method (D-28), `scripts/run_g4.py` and `perf/k6_200rps.js`:** k6 runs in a container on the Compose network and calls nginx (`http://nginx:80`), so Docker Desktop's port forwarding is not in the path; constant arrival rate of 200 rps; 10 s warm-up then 60 s measured; metrics tagged by phase so warm-up is excluded; p50, p95 and p99 exported; error rate, dropped iterations and status codes recorded; baseline and protected runs alternate, 3 pairs, and the **median** overhead is reported. Stack: nginx, 3 API instances, worker, Postgres 15, Redis 7; Windows laptop with Docker Desktop.
 
@@ -520,10 +520,10 @@ The five chaos tests passed three consecutive runs on 2026-12-05 with identical 
 **Reading it.**
 1. The first two runs are not evidence. The load generator reached the stack through Docker Desktop's port forwarding, p99 was not exported, warm-up could not be separated from the measured phase, the baseline was `/healthz` (a different handler), and the rig was saturated (the baseline itself moved from p50 70 ms to 12 ms between runs). They stay in `perf/results/` for history.
 2. After the harness was corrected (`after_lua`) the overhead was +14.78 ms p95 with 0 errors and 0 dropped iterations, and the three pairs agreed closely, so the effect was real and stable.
-3. The Redis fsync policy explains most of the remaining gap. On the same machine, `always` costs +11.43 ms p95 (pairs: +9.97, +11.44, +11.30 ms; only the first is under 10 ms) and `everysec` costs +3.91 ms. About 7.5 ms of p95 is the fsync that `always` performs on every admit, which on Docker Desktop's virtual disk is slow. This matches the spike (section 6 of SPIKE_RESULTS.md: `admit` p95 2.6 ms with `always` against 0.29 ms without AOF on this machine).
+3. The Redis fsync policy explains most of the remaining gap. On the same machine, `always` costs +11.43 ms p95 (pairs: +9.97, +11.44, +11.30 ms; only the first is under 10 ms) and `everysec` costs +3.91 ms in the first single pair and +3.81 ms in the 3-pair confirmation (`final_everysec`). About 7.5 ms of p95 is the fsync that `always` performs on every admit, which on Docker Desktop's virtual disk is slow. This matches the spike (section 6 of SPIKE_RESULTS.md: `admit` p95 2.6 ms with `always` against 0.29 ms without AOF on this machine).
 4. Decision D-11 follows: ship `everysec`, keep `always` as a documented switch, and state the durability window (section 16).
 
-**What this does not show.** `everysec` has one measured pair until `final_everysec` is filled in. All numbers come from one Windows/Docker Desktop machine with k6 on the same host; a Linux disk may make `always` affordable, which was not measured. `INFO persistence` showed `aof_delayed_fsync:0`, but that counter only covers the background fsync used by `everysec`, so it says nothing about `always`. The AOF reached about 52 MB without a rewrite; Redis starts an automatic rewrite (a fork) at 64 MB by default, which was not measured under load. Not isolated: nginx upstream keep-alive, the cost of the synchronous database layer on admin routes.
+**What this does not show.** All numbers come from one Windows/Docker Desktop machine with k6 on the same host; a Linux disk may make `always` affordable, which was not measured. `INFO persistence` showed `aof_delayed_fsync:0`, but that counter only covers the background fsync used by `everysec`, so it says nothing about `always`. The AOF reached about 52 MB without a rewrite; Redis starts an automatic rewrite (a fork) at 64 MB by default, which was not measured under load. Not isolated: nginx upstream keep-alive, the cost of the synchronous database layer on admin routes.
 
 ## 22. Known limitations (and readiness for change)
 
@@ -546,7 +546,7 @@ The full list with effects and mitigations is [LIMITATIONS.md](LIMITATIONS.md). 
 | Revoke window and Redis-ahead-of-Postgres after a failed commit | Short windows repaired by repeating the call or the worker sync; not tested |
 | Void only covers a raising handler | A handler that returns a non-2xx response object without raising is not voided |
 | A void racing a load-balancer replay | If nginx retries a request on another instance (served as a replay, free) and the first instance later voids, one served request is uncounted: an undercount of one in a rare case |
-| `/v1/quote/baseline` exists for G-4 | An unauthenticated route; block it at nginx or remove it outside measurements |
+| `/v1/quote/baseline` exists for G-4 | An unauthenticated route in the code; the shipped nginx configuration returns 404 for it, so it is not reachable through the load balancer; lift the block only for a G-4 run |
 | Measurements from one machine | G-4 numbers (and the fsync cost) will differ on other hardware |
 
 **Readiness for the expected mid-month change (C-08).** Plan limits are data; the limiter is generic over a scope key and window; usage is stored hourly.
@@ -590,9 +590,9 @@ Reviewed as a strict reviewer would. Weaknesses found and what changed:
 | Concurrent duplicate request ids admit once | **Measured** in the spike (200 of 200 rounds) |
 | Persistence off loses everything; `always` loses nothing on a process kill | **Measured** in the spike (not power loss) |
 | G-1: exact limits across 3 instances through nginx | **Proven:** `test_quota_is_exact_across_instances` (20 rounds) and `test_rate_limit_is_exact_across_instances` |
-| G-2: a database dump yields no usable key | **Proven:** compose test over `pg_dump`, the Redis dump and all Compose logs found no secret and no key, and every replay form got 401 (`docs/evidence/g2_db_dump_no_usable_keys.txt`) |
+| G-2: a database dump yields no usable key | **Proven:** compose test over `pg_dump`, the Redis dump and all Compose logs found no secret, no key and no server secret (`ADMIN_TOKEN`, `KEY_PEPPER`), and every replay form got 401 (`docs/evidence/g2_db_dump_no_usable_keys.txt`, passing run of 2026-12-08) |
 | G-3: usage matches served across instance kill, Redis restart, Redis wipe, worker kill, Postgres stop | **Proven:** five chaos tests, three consecutive identical runs (`docs/evidence/g3_chaos.txt`); the fsync durability window is not exercised (section 16) |
-| G-4: limiter overhead < 10 ms p95 at 200 rps | **Measured:** passes with `everysec`, fails with `always` by about 1.4 ms on the reference machine (section 21); 3-pair `everysec` confirmation to be filled in |
+| G-4: limiter overhead < 10 ms p95 at 200 rps | **Measured:** passes with `everysec` (3 pairs, +3.81 ms p95, `final_everysec`, 2026-12-06), fails with `always` by about 1.4 ms on the reference machine (section 21) |
 | Rotation without downtime | **Proven:** `test_rotation_no_downtime_under_load` |
 | Compose stack starts with `docker compose up` | **Verified on the student's machine** (Windows, Docker Desktop); CI builds and runs it on every push |
 | fsync durability under power loss | **Not verified** (either policy) |
@@ -611,3 +611,14 @@ Findings from the last review pass and what changed:
 | 6 | An unknown key prefix returned before any HMAC, so timing revealed whether a prefix exists | Equal-cost dummy HMAC (D-29) |
 | 7 | Create and rotate write Redis before the commit, which section 15 described the other way round | Section 15 corrected; the Redis-ahead-of-Postgres window is listed in LIMITATIONS.md |
 | 8 | DECISIONS.md numbered D-24 to D-26 differently from this document and still mentioned `public_id`, `hash_version` and `grace_until` | Numbering aligned; stale text removed |
+
+## Appendix D. Review round after submission (2026-12-08)
+
+Findings from the reviewer's walkthrough preparation and what changed:
+
+| # | Finding | Resolution |
+|---|---|---|
+| 1 | The brief forbids inline suppressions, but the code had a `# type: ignore` in `config.py`, a `# noqa: S311` in `quotes.py` and `# noqa: E402` comments in `tests/conftest.py` | All removed. The quote handler uses `secrets.choice`; the test environment defaults are still set before the imports in `tests/conftest.py`, which ruff accepts without a comment. ruff check, ruff format and mypy are clean and the default `pytest` run passes (184 tests) |
+| 2 | `docs/evidence/g2_db_dump_no_usable_keys.txt` recorded a failed run (`UnboundLocalError` on `logs`) while this document called G-2 proven from it | The G-2 test was run again and passed; the evidence file was replaced with that run (1 passed, 0 secret matches, 0 key matches, all three replay forms 401) |
+| 3 | `/v1/quote/baseline` was reachable through the load balancer without authentication | `nginx/nginx.conf` now returns 404 for it; section 21 notes that a G-4 run needs the block lifted |
+| 4 | `appendfsync everysec` can lose about 1 s of counted requests on a hard crash | No change in behavior. The window, the measurements that led to it (`always` +11.43 ms p95, `everysec` +3.81 ms) and the alternative are recorded in sections 16, 21 and 22 and in D-11 |
