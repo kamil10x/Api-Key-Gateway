@@ -1,6 +1,8 @@
+G-2 DB dump no usable keys, 2026-12-08T17:10:39+00:00
+
+$ pytest tests/compose/test_db_dump_no_usable_keys.py -s -v
 ============================= test session starts =============================
 platform win32 -- Python 3.13.14, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway\.venv\Scripts\python.exe
-cachedir: .pytest_cache
 rootdir: C:\Users\shaik\OneDrive\Desktop\kamil\Springer Capital\Api-Key-Gateway
 configfile: pyproject.toml
 plugins: anyio-4.16.0, asyncio-1.5.0
@@ -9,11 +11,11 @@ collecting ... collected 1 item
 
 tests/compose/test_db_dump_no_usable_keys.py::test_db_dump_no_usable_keys 
 [G-2 summary]
-  pg_dump_bytes=50127546 (audit_log_rows=409)
-  redis_dump_bytes=53671
-  compose_logs_bytes=62120
+  pg_dump_bytes=50126436 (audit_log_rows=406)
+  redis_dump_bytes=53307
+  compose_logs_bytes=44623
   secret_matches=0, api_key_matches=0
-  replay_status=401 (tested raw key_hash, qk_67f6aff03fef_<key_hash>, qk_67f6aff03fef_67f6aff03fef)
+  replay_status=401 (tested raw key_hash, qk_e566386d8b3d_<key_hash>, qk_e566386d8b3d_e566386d8b3d)
 PASSED
 
 ============================== warnings summary ===============================
@@ -22,4 +24,4 @@ PASSED
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-================== 1 passed, 1 warning in 366.26s (0:06:06) ===================
+================== 1 passed, 1 warning in 364.31s (0:06:04) ===================
